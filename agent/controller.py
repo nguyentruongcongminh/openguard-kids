@@ -24,7 +24,7 @@ except ImportError:
     # import with no known parent package" — phải dùng import phẳng.
     from timekeeper import TimeKeeper
 
-from shared.contract import SYSTEM_PROCESSES, subject_domain
+from shared.contract import is_system_process, subject_domain
 
 WHITELIST = {
     "system", "registry", "csrss.exe", "winlogon.exe", "wininit.exe",
@@ -134,10 +134,9 @@ class AgentController:
 
     # ------------------------------------------------------------ callbacks
     def _emit(self, type_: str, subject: str = "", duration: float = 0) -> None:
-        # Tiến trình hệ thống chạy nền (vd smartscreen.exe) không phải "ứng
+        # Tiến trình hệ thống / cập nhật / tiện ích chạy nền không phải "ứng
         # dụng con đã dùng" — không ghi vào báo cáo sử dụng.
-        if type_ in ("app_start", "app_stop") \
-                and (subject or "").lower() in SYSTEM_PROCESSES:
+        if type_ in ("app_start", "app_stop") and is_system_process(subject):
             return
         try:
             self.store.queue_event(type_, subject, duration, self.pm.version())
@@ -175,8 +174,10 @@ class AgentController:
                        "sẽ đi vòng qua bộ lọc của OpenGuard Kids")
             else:
                 why = "trang thuộc nhóm nội dung phụ huynh chọn chặn"
+            setter = (self.pm.current() or {}).get("updated_by")
+            by_who = f"phụ huynh ({setter})" if setter else "phụ huynh"
             text = (f"Trang {subj} bị chặn vì {why}. "
-                    f"Luật do phụ huynh đặt (chính sách phiên bản {self.pm.version()}). "
+                    f"Luật do {by_who} đặt (chính sách phiên bản {self.pm.version()}). "
                     "Nếu con cho rằng bị chặn nhầm, hãy bấm nút 'Báo chặn nhầm' "
                     "trong cửa sổ OpenGuard Kids ở khay hệ thống để xin phụ huynh xem lại.")
             self.on_notify({"kind": "blocked_domain", "subject": subj, "text": text})
@@ -185,7 +186,9 @@ class AgentController:
 
     def _on_warning(self, remaining_sec: int, stage: int) -> None:
         if stage == 0:
-            text = ("Đã hết giờ hôm nay — con có 1 phút ân hạn để lưu bài, "
+            grace = int(self.pm.time_cfg().get("grace_sec", 60) or 60)
+            grace_txt = "1 phút" if grace == 60 else f"{grace} giây"
+            text = (f"Đã hết giờ hôm nay — con có {grace_txt} ân hạn để lưu bài, "
                     "máy sẽ khóa ngay sau đó.")
         else:
             text = f"Còn {stage} phút nữa là hết giờ hôm nay — nhớ lưu bài nhé!"
@@ -318,50 +321,68 @@ class AgentController:
                 continue
             present.setdefault(exe, {"name": name, "pids": []})["pids"].append(proc.pid)
 
-        # mở/đóng phiên
+        active = (not self.keeper._is_locked()) and (self.keeper._idle() < 300)
+
+        # mở/đóng phiên — chỉ theo dõi ứng dụng thật (bỏ qua tiến trình hệ thống/
+        # cập nhật/tiện ích nền) và chỉ tích lũy khi máy đang mở, có thao tác.
         for exe, info in present.items():
+            if is_system_process(info["name"], exe):
+                continue
             if exe not in self._sessions:
                 self._sessions[exe] = {"name": info["name"], "start": now_mono,
-                                       "last_seen": now_mono, "missed": 0}
+                                       "last_seen": now_mono, "active_sec": 0.0, "missed": 0}
                 self._emit("app_start", info["name"])
             else:
-                self._sessions[exe]["last_seen"] = now_mono
-                self._sessions[exe]["missed"] = 0
+                sess = self._sessions[exe]
+                sess["last_seen"] = now_mono
+                sess["missed"] = 0
+                if active and "active_sec" in sess:
+                    sess["active_sec"] += dt_scan
         for exe in list(self._sessions):
             if exe not in present:
                 sess = self._sessions[exe]
                 sess["missed"] += 1
                 if sess["missed"] >= 2:
-                    duration = sess["last_seen"] - sess["start"]
+                    duration = (sess["active_sec"] if "active_sec" in sess
+                                else (sess["last_seen"] - sess["start"]))
                     if duration >= 3:
                         self._emit("app_stop", sess["name"], round(duration, 1))
                     del self._sessions[exe]
 
-        # ngân sách theo nhóm + hạn mức theo ứng dụng (tích lũy theo phiên đang chạy)
+        # ngân sách theo nhóm + hạn mức theo ứng dụng (tích lũy khi phiên hoạt động)
         budgets = self.pm.group_budgets()
+        stale = self.keeper.policy_stale()
         cat_active: dict[str, list] = {}
         for exe, info in present.items():
             rule = self._rule_for(info["name"], exe)
+            if rule is None and is_system_process(info["name"], exe):
+                continue
             category = (rule or {}).get("category") or "khac"
             cat_active.setdefault(category, []).append((exe, info, rule))
-            if rule is not None:
+            if rule is not None and active:
                 key = f"app_used_{info['name'].lower()}_{day}"
                 self.store.kv_set(key, float(self.store.kv_get(key, 0) or 0) + dt_scan)
+        blocked_exes: set[str] = set()
         for category, members in cat_active.items():
             key = f"cat_used_{category}_{day}"
-            used = float(self.store.kv_get(key, 0) or 0) + dt_scan
-            self.store.kv_set(key, used)
+            used = float(self.store.kv_get(key, 0) or 0)
+            if active:
+                used += dt_scan
+                self.store.kv_set(key, used)
             budget = budgets.get(category)
             # KT5: khi stale, ngân sách nhóm (phần thời gian) cũng fail-open
             # như quota/lịch; luật chặn app đích danh vẫn thi hành ở dưới.
-            if budget is not None and used > float(budget) * 60 \
-                    and not self.keeper.policy_stale():
+            if budget is not None and not stale \
+                    and (float(budget) <= 0 or used > float(budget) * 60):
                 for exe, info, _rule in members:
                     self._block(exe, info, "category_cap",
                                 f"Nhóm '{category}' đã hết ngân sách {budget} phút hôm nay")
+                    blocked_exes.add(exe)
 
         # luật theo ứng dụng
         for exe, info in present.items():
+            if exe in blocked_exes:
+                continue
             rule = self._rule_for(info["name"], exe)
             if rule is None:
                 continue
@@ -369,13 +390,14 @@ class AgentController:
             if rule.get("action") == "block":
                 self._block(exe, info, "block_rule",
                             "Ứng dụng nằm trong danh sách chặn của phụ huynh")
-            elif not in_windows(rule.get("windows") or [], when):
+            elif not stale and not in_windows(rule.get("windows") or [], when):
                 wins = ", ".join(f"{w.get('from')}–{w.get('to')}" for w in rule.get("windows", []))
                 self._block(exe, info, "outside_window",
                             f"Ngoài khung giờ được phép ({wins})")
-            elif rule.get("daily_cap_min") is not None:
+            elif not stale and rule.get("daily_cap_min") is not None:
                 used = float(self.store.kv_get(f"app_used_{name.lower()}_{day}", 0) or 0)
-                if used > float(rule["daily_cap_min"]) * 60:
+                cap = float(rule["daily_cap_min"])
+                if cap <= 0 or used > cap * 60:
                     self._block(exe, info, "daily_cap",
                                 f"Đã dùng hết {rule['daily_cap_min']} phút cho ứng dụng này hôm nay")
 
@@ -384,7 +406,7 @@ class AgentController:
         for pid in info.get("pids", []):
             try:
                 psutil.Process(pid).terminate()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
+            except psutil.Error:
                 pass
         self._sessions.pop(exe, None)
         self._emit("blocked_app", name)
@@ -392,17 +414,19 @@ class AgentController:
         now = time.monotonic()
         if now - self._block_notified.get(spam_key, -1e18) > 300:
             self._block_notified[spam_key] = now
+            setter = (self.pm.current() or {}).get("updated_by")
+            by_who = f"phụ huynh ({setter})" if setter else "phụ huynh"
             self.on_notify({
                 "kind": "blocked_app", "subject": name,
                 "text": (f"Ứng dụng {name} đã bị chặn. Lý do: {detail}. "
-                         f"Luật do phụ huynh đặt (chính sách phiên bản {self.pm.version()}). "
+                         f"Luật do {by_who} đặt (chính sách phiên bản {self.pm.version()}). "
                          "Nếu con nghĩ bị chặn nhầm, hãy bấm 'Báo chặn nhầm' trong cửa sổ OpenGuard Kids."),
             })
 
     def _flush_sessions(self) -> None:
-        now_mono = time.monotonic()
         for exe, sess in list(self._sessions.items()):
-            duration = sess["last_seen"] - sess["start"]
+            duration = (sess["active_sec"] if "active_sec" in sess
+                        else (sess["last_seen"] - sess["start"]))
             if duration >= 3:
                 self._emit("app_stop", sess["name"], round(duration, 1))
         self._sessions.clear()
@@ -429,11 +453,42 @@ class AgentController:
             elif isinstance(msg, dict) and ("type" in msg or "command" in msg):
                 self.execute_command(msg)
 
+    def _cmd_already_done(self, cmd_id) -> bool:
+        if not cmd_id:
+            return False
+        try:
+            raw = self.store.kv_get("acked_cmd_ids", "[]")
+            seen = json.loads(raw) if isinstance(raw, str) else []
+            return int(cmd_id) in seen
+        except Exception:
+            return False
+
+    def _mark_cmd_done(self, cmd_id) -> None:
+        if not cmd_id:
+            return
+        try:
+            raw = self.store.kv_get("acked_cmd_ids", "[]")
+            seen = json.loads(raw) if isinstance(raw, str) else []
+            cid = int(cmd_id)
+            if cid not in seen:
+                seen.append(cid)
+            self.store.kv_set("acked_cmd_ids", json.dumps(seen[-100:]))
+        except Exception:
+            pass
+
     def execute_command(self, cmd: dict) -> None:
         if not isinstance(cmd, dict):
             return
         ctype = cmd.get("type") or cmd.get("command")
         payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
+        cmd_id = cmd.get("id")
+        if self._cmd_already_done(cmd_id):
+            if cmd_id and self.client is not None:
+                try:
+                    self.client.ack_command(int(cmd_id))
+                except Exception:
+                    pass
+            return
         keeper = self.keeper
         if ctype == "lock_now":
             keeper.lock_now()
@@ -452,9 +507,10 @@ class AgentController:
             self.pm.reload_from_store()
         else:
             return
-        if cmd.get("id") and self.client is not None:
+        self._mark_cmd_done(cmd_id)
+        if cmd_id and self.client is not None:
             try:
-                self.client.ack_command(int(cmd["id"]))
+                self.client.ack_command(int(cmd_id))
             except Exception:
                 pass
 

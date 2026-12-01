@@ -103,21 +103,12 @@ tự chạy lại khi lỗi (5/15/60 giây); nhật ký nằm tại
 > Gỡ service khi cần: `.\scripts\uninstall_agent.ps1` (quyền Administrator).
 > Dữ liệu trong ProgramData được giữ lại.
 
-## Bước 7 — Cho Tray tự chạy khi trẻ đăng nhập
+## Bước 7 — Tự chạy Tray khi trẻ đăng nhập (đã tự động tạo ở Bước 6)
 
-Chạy PowerShell **thường** (không cần admin) trong **đúng tài khoản của trẻ**:
+Script `install_agent.ps1` ở Bước 6 đã tự tạo **Scheduled Task `OpenGuardKidsTray`** để chạy `pythonw.exe agent\tray.py` ngay khi đúng tài khoản Standard của trẻ đăng nhập (chạy được cả khi laptop dùng pin, tài khoản Standard không tự xóa được).
 
-```powershell
-$startup = [Environment]::GetFolderPath('Startup')
-$ws = New-Object -ComObject WScript.Shell
-$sc = $ws.CreateShortcut("$startup\OpenGuard Kids Tray.lnk")
-$sc.TargetPath = "C:\OpenGuardKids-v2\.venv\Scripts\pythonw.exe"
-$sc.Arguments = "C:\OpenGuardKids-v2\agent\tray.py"
-$sc.WorkingDirectory = "C:\OpenGuardKids-v2"
-$sc.Save()
-```
-
-Mở Tray ngay để kiểm tra (không cần chờ đăng nhập lại):
+- Chỉ cần đăng xuất tài khoản Admin và đăng nhập vào tài khoản Windows của trẻ → biểu tượng OpenGuard Kids sẽ tự xuất hiện ở khay hệ thống trong vài giây.
+- Nếu muốn mở Tray thủ công ngay để kiểm tra trong phiên của trẻ:
 
 ```powershell
 Start-Process "C:\OpenGuardKids-v2\.venv\Scripts\pythonw.exe" -ArgumentList "C:\OpenGuardKids-v2\agent\tray.py" -WorkingDirectory "C:\OpenGuardKids-v2"
@@ -129,31 +120,23 @@ dừng** — không có chế độ chạy ẩn.
 
 ## Bước 8 — Trỏ DNS về agent để bật lọc web (làm CUỐI CÙNG)
 
-Chỉ làm bước này **sau khi service đã chạy thường trực** — nếu agent chưa cố
-định mà DNS đã trỏ về 127.0.0.1, máy sẽ mất mạng mỗi khi agent tắt.
-
-Ghi lại DNS hiện tại trước khi đổi:
+Chỉ làm bước này **sau khi service đã chạy thường trực** và đã thấy biểu tượng
+Tray hiện ổn định trong phiên của trẻ. Chạy PowerShell **Administrator** tại
+thư mục dự án:
 
 ```powershell
-Get-DnsClientServerAddress -AddressFamily IPv4
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+.\scripts\set_dns.ps1
 ```
 
-Đổi cả hai họ địa chỉ (thiếu IPv6 là trình duyệt đi vòng qua router — xem
-mục sự cố):
+Script sẽ tự kiểm tra service đang `Running`, đặt cả DNS IPv4 (`127.0.0.1`) và
+IPv6 (`::1`) cho mọi card mạng đang kết nối (Wi-Fi/Ethernet) trong một lệnh và
+xóa DNS cache (tránh rò DNS qua router `fe80::1`).
+
+Khôi phục DNS về tự động khi cần (mất mạng, tắt/gỡ agent):
 
 ```powershell
-Get-NetAdapter | Where-Object Status -eq "Up" | Set-DnsClientServerAddress -ServerAddresses 127.0.0.1
-Set-DnsClientServerAddress -InterfaceAlias "Wi-Fi" -ServerAddresses "::1"
-Clear-DnsClientCache
-```
-
-(Lệnh Set **không** có tham số `-AddressFamily` — nó tự hiểu họ qua địa chỉ
-đưa vào. Card mạng có thể tên khác "Wi-Fi" — xem bằng `Get-NetAdapter`.)
-
-Khôi phục khi cần (mất mạng, gỡ agent):
-
-```powershell
-Get-NetAdapter | Where-Object Status -eq "Up" | Set-DnsClientServerAddress -ResetServerAddresses
+.\scripts\reset_dns.ps1
 ```
 
 ## Bước 9 — Kiểm tra nghiệm thu trên máy trẻ
@@ -167,7 +150,7 @@ Get-NetAdapter | Where-Object Status -eq "Up" | Set-DnsClientServerAddress -Rese
 | 5 | Đặt luật chặn một ứng dụng (ví dụ notepad.exe) trên dashboard | Mở ứng dụng đó → bị đóng + Tray báo "Ứng dụng bị chặn" |
 | 6 | Mở tab mới vào `youtube.com` | Không tải được (đã bị chặn ở tầng DNS với trẻ 6–11 tuổi); `youtubekids.com` vào bình thường |
 | 7 | Vào một trang được phép (ví dụ vnexpress.net), mở "Hôm nay em đã dùng gì" | Tên miền hiện trong mục trang web; số lần trang bị chặn tăng sau nhịp 6 |
-| 8 | Dashboard đổi hạn mức bất kỳ, bấm Lưu | Tray cập nhật trong ~10 giây (đẩy tức thời qua WebSocket) — nhớ **đóng rồi mở lại** cửa sổ Tray vì cửa sổ đang mở không tự làm mới |
+| 8 | Dashboard đổi hạn mức bất kỳ, bấm Lưu | Tray cập nhật trong ~10 giây (đẩy tức thời qua WebSocket; cửa sổ "Thời gian còn lại" tự làm mới mỗi 5 giây) |
 
 ## Bước 10 — Sự cố thường gặp (đều đã gặp thật khi triển khai)
 
@@ -181,12 +164,10 @@ Get-NetAdapter | Where-Object Status -eq "Up" | Set-DnsClientServerAddress -Rese
 | Hết giờ, có thông báo nhưng máy không khóa | Tray chưa chạy hoặc đang chạy bản cũ — khóa máy do **Tray** thực thi trong phiên; khởi động lại Tray theo bước 7 |
 | Vào web được nhưng báo cáo không có tên miền | Kiểm tra DNS **IPv6** của Wi-Fi: nếu còn `fe80::1` (DNS của router) thì đặt lại thành `::1` theo bước 8. Trình duyệt bật "Secure DNS" (DoH): các điểm cuối DoH đã biết bị chặn theo mặc định nên trình duyệt sẽ báo lỗi phân giải — đó là hành vi đúng; muốn dùng DoH thì phụ huynh tạo luật allow đích danh cho điểm cuối đó |
 | Mất hẳn phân giải tên miền (web nào cũng không vào) sau khi Tray bị tắt | Agent **tự dừng khi mất biểu tượng Tray** (minh bạch F5.8): Tray bị tắt quá 60 giây (hoặc không hiện được icon) thì service dừng theo, DNS proxy cũng tắt — mà DNS đang trỏ về 127.0.0.1/::1 nên máy mất phân giải tên. Khôi phục: khởi động lại service (hoặc khởi động lại máy), hoặc khôi phục DNS bằng lệnh ở bước 8 nếu chưa muốn chạy agent |
-| Báo cáo "ứng dụng đã dùng" lẫn tiến trình lạ (WUDFHost, ekrn...) | Đó là dịch vụ nền chạy từ lúc mở máy; agent đã lọc theo tài khoản SYSTEM + danh sách tên — dữ liệu ghi từ các bản cũ trong cùng ngày vẫn còn, sang ngày mới sẽ sạch |
+| Báo cáo lẫn tiến trình/tên miền chạy ngầm (WUDFHost, backgroundTaskHost, microsoft.com...) | Agent và Server đã áp bộ lọc `is_system_process()` và `is_background_domain()` ở cả lúc ghi lẫn lúc đọc báo cáo |
 
 ## Bước 11 — Gỡ cài đặt hoàn toàn
 
-1. Khôi phục DNS (lệnh ở bước 8).
-2. `.\scripts\uninstall_agent.ps1` (PowerShell Administrator).
-3. Xóa shortcut trong thư mục Startup của tài khoản trẻ.
-4. (Tùy chọn) Xóa `C:\ProgramData\OpenGuardKids` và thư mục dự án.
-5. Trên dashboard, thu hồi thiết bị (revoke) để server ngừng nhận dữ liệu.
+1. Chạy `.\scripts\uninstall_agent.ps1` (PowerShell Administrator) — script tự khôi phục DNS về tự động, gỡ Scheduled Task `OpenGuardKidsTray`, dừng Tray và gỡ Windows Service `OpenGuardKidsAgent`.
+2. (Tùy chọn) Xóa `C:\ProgramData\OpenGuardKids` và thư mục dự án `C:\OpenGuardKids-v2`.
+3. Trên dashboard, thu hồi thiết bị (revoke) để server ngừng nhận dữ liệu.

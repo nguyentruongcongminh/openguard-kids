@@ -6,10 +6,17 @@
 - Sự kiện domain_query (chỉ tên miền cấp hai, gom theo 5 phút) và
   blocked_domain theo đúng lược đồ F3.
 """
+import concurrent.futures
+import os
 import socket
 import struct
+import sys
 import threading
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from shared.contract import is_background_domain  # noqa: E402
 
 SAFESEARCH_MAP = {
     "google.com": "forcesafesearch.google.com",
@@ -112,7 +119,8 @@ def _servfail(query_packet):
 
 def forward(query_packet, upstream=("8.8.8.8", 53), timeout=3):
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        family = socket.AF_INET6 if ":" in str(upstream[0]) else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
             sock.settimeout(timeout)
             sock.sendto(query_packet, upstream)
             data, _ = sock.recvfrom(4096)
@@ -151,10 +159,11 @@ def build_safesearch_response(query_packet, upstream=("8.8.8.8", 53), timeout=3)
         ancount = struct.unpack_from("!H", raw, 6)[0]
     except Exception:
         raise UpstreamSilent("gói trả lời của upstream hỏng")
-    # chép các bản ghi trả lời A/AAAA của upstream (tên trỏ về question của upstream,
-    # giữ nguyên vì rdata mới là phần quan trọng; tên được thay bằng con trỏ 0xC00C
-    # trỏ tới question trong gói trả lời của ta khi cần — ở đây ta dựng lại từng RR
-    # với tên = con trỏ về question gốc).
+    # Theo RFC 1034/1035: bản ghi CNAME gắn với tên truy vấn (0xC00C -> target),
+    # còn các bản ghi A/AAAA đi kèm phải mang owner name là chính target
+    # (không được cùng dùng 0xC00C vì một tên miền không thể vừa có CNAME vừa
+    # có A/AAAA cùng owner).
+    cname_rdata = encode_qname(target)
     answers = b""
     offset = uqend
     copied = 0
@@ -178,25 +187,27 @@ def build_safesearch_response(query_packet, upstream=("8.8.8.8", 53), timeout=3)
         offset = name_end + 10 + rdlen
         if rtype != qtype:
             continue
-        answers += struct.pack("!HHHIH", 0xC00C, rtype, rclass, ttl, rdlen) + rdata
+        answers += cname_rdata + struct.pack("!HHIH", rtype, rclass, ttl, rdlen) + rdata
         copied += 1
     if not copied:
         return None
-    cname_rdata = encode_qname(target)
     cname = struct.pack("!HHHIH", 0xC00C, 5, qclass, 300, len(cname_rdata)) + cname_rdata
     return _response(query_packet, 0, cname + answers, copied + 1)
 
 
 class DnsProxy:
     def __init__(self, pm, bind=("127.0.0.1", 53), upstream=("8.8.8.8", 53),
-                 on_event=None):
+                 on_event=None, max_workers: int = 16):
         self.pm = pm
         self.bind = bind
         self.upstream = upstream
         self.on_event = on_event  # fn(type, subject)
+        self._max_workers = max(1, int(max_workers))
         self._sock = None
         self._thread = None
+        self._pool = None
         self._stop = threading.Event()
+        self._log_lock = threading.Lock()
         self._log_at: dict = {}
 
     def start(self):
@@ -208,6 +219,14 @@ class DnsProxy:
         family = socket.AF_INET6 if ":" in str(self.bind[0]) else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name == "nt" and hasattr(socket, "SIO_UDP_CONNRESET"):
+            # Windows UDP: một client đóng cổng sớm sinh ICMP Port Unreachable
+            # khiến recvfrom() lần sau văng ConnectionResetError (WinError 10054).
+            # Tắt báo lỗi này để vòng lặp proxy không bao giờ chết giữa chừng.
+            try:
+                sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+            except OSError:
+                pass
         try:
             sock.bind(self.bind)
         except Exception:
@@ -216,6 +235,8 @@ class DnsProxy:
         sock.settimeout(0.5)
         self._sock = sock
         self._stop.clear()
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._max_workers, thread_name_prefix="OGK-DNS")
         self._thread = threading.Thread(target=self._serve, args=(sock,), daemon=True)
         self._thread.start()
 
@@ -230,9 +251,21 @@ class DnsProxy:
         if self._thread is not None:
             self._thread.join(timeout=2)
             self._thread = None
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
 
     def decide(self, domain: str) -> str:
         return self.pm.web_decision(domain)
+
+    def _handle_safe(self, sock, data, addr):
+        try:
+            self._handle(sock, data, addr)
+        except Exception:
+            pass
 
     def _serve(self, sock):
         while not self._stop.is_set():
@@ -240,12 +273,21 @@ class DnsProxy:
                 data, addr = sock.recvfrom(2048)
             except socket.timeout:
                 continue
-            except OSError:
-                break
-            try:
-                self._handle(sock, data, addr)
-            except Exception:
+            except ConnectionResetError:
+                # Dự phòng WinError 10054 trên Windows UDP: không dừng proxy.
                 continue
+            except OSError:
+                if self._stop.is_set():
+                    break
+                continue
+            pool = self._pool
+            if pool is not None:
+                try:
+                    pool.submit(self._handle_safe, sock, data, addr)
+                except RuntimeError:
+                    break
+            else:
+                self._handle_safe(sock, data, addr)
 
     def _handle(self, sock, data, addr):
         try:
@@ -257,29 +299,36 @@ class DnsProxy:
             self._send(sock, build_nxdomain(data), addr)
             self._emit_throttled("blocked_domain", domain, 60)
             return
-        # Truy van nguoc (PTR) khong phai "trang web tre vao" - khong ghi
-        # vao bao cao (may tre that 17/11: in-addr.arpa loat len bao cao).
-        if domain not in ("in-addr.arpa", "ip6.arpa") and not domain.endswith(
-                (".in-addr.arpa", ".ip6.arpa")):
+        # Bỏ qua truy vấn ngược (PTR) và tên miền hệ điều hành/cập nhật/telemetry/CDN
+        # chạy ngầm (microsoft.com, windowsupdate.com, googleapis.com, gstatic.com,
+        # intel.com...) để thống kê chỉ phản ánh trang web trẻ thật sự truy cập.
+        if not is_background_domain(domain):
             self._emit_throttled("domain_query", domain, 300)
-        if qtype in (1, 28) and self.pm.safesearch_on() and _norm(domain) in SAFESEARCH_MAP:
-            try:
-                resp = build_safesearch_response(data, self.upstream)
-            except UpstreamSilent:
-                # Upstream câm lặng: SERVFAIL (rcode 2) để client thử lại
-                # sau, không cache phủ định như NODATA.
-                self._send(sock, _response(data, 2), addr)
+        if self.pm.safesearch_on() and _norm(domain) in SAFESEARCH_MAP:
+            # Chrome/Edge gửi thêm truy vấn HTTPS (65) / SVCB (64) chứa ipv4hint/
+            # ipv6hint trỏ thẳng IP thật của Google/YouTube, qua mặt SafeSearch.
+            # Trả NODATA rỗng để trình duyệt bắt buộc phân giải A/AAAA qua CNAME ép.
+            if qtype in (64, 65):
+                self._send(sock, _response(data, 0), addr)
                 return
-            if resp is not None:
-                self._send(sock, resp, addr)
+            if qtype in (1, 28):
+                try:
+                    resp = build_safesearch_response(data, self.upstream)
+                except UpstreamSilent:
+                    # Upstream câm lặng: SERVFAIL (rcode 2) để client thử lại
+                    # sau, không cache phủ định như NODATA.
+                    self._send(sock, _response(data, 2), addr)
+                    return
+                if resp is not None:
+                    self._send(sock, resp, addr)
+                    return
+                # Không dựng được trả lời SafeSearch (vd upstream không có bản
+                # ghi AAAA của máy chủ SafeSearch): trả NODATA rỗng thay vì
+                # chuyển tiếp truy vấn gốc — chuyển tiếp sẽ lộ địa chỉ THẬT của
+                # Google/YouTube và vượt SafeSearch (thường là qua IPv6).
+                # Client nhận NODATA sẽ dùng họ địa chỉ còn lại (vẫn qua CNAME ép).
+                self._send(sock, _response(data, 0), addr)
                 return
-            # Không dựng được trả lời SafeSearch (vd upstream không có bản
-            # ghi AAAA của máy chủ SafeSearch): trả NODATA rỗng thay vì
-            # chuyển tiếp truy vấn gốc — chuyển tiếp sẽ lộ địa chỉ THẬT của
-            # Google/YouTube và vượt SafeSearch (thường là qua IPv6).
-            # Client nhận NODATA sẽ dùng họ địa chỉ còn lại (vẫn qua CNAME ép).
-            self._send(sock, _response(data, 0), addr)
-            return
         self._send(sock, forward(data, self.upstream), addr)
 
     def _emit_throttled(self, type_: str, domain: str, window: float) -> None:
@@ -287,9 +336,10 @@ class DnsProxy:
             return
         key = (type_, _norm(domain))
         now = time.monotonic()
-        if now - self._log_at.get(key, -1e18) < window:
-            return
-        self._log_at[key] = now
+        with self._log_lock:
+            if now - self._log_at.get(key, -1e18) < window:
+                return
+            self._log_at[key] = now
         try:
             self.on_event(type_, domain)
         except Exception:

@@ -423,11 +423,131 @@ def test_admin_overview_forbidden_for_plain_parent():
     assert p.get("/admin/overview").status_code == 403
 
 
+def test_false_block_approval_for_windows_exe_updates_app_rules():
+    p, child, dev = enrolled_parent()
+    did = dev["device_id"]
+    # Phụ huynh chặn notepad.exe
+    r = p.post(f"/policy/{did}/apps", {"name": "notepad.exe", "action": "block", "category": "khac"})
+    assert r.status_code == 201, r.text
+    # Trẻ báo chặn nhầm notepad.exe
+    c = TestClient(app)
+    r = c.post("/device/requests", json={"type": "false_block", "subject": "notepad.exe",
+                                         "reason": "ghi chu bai hoc"}, headers=dev_headers(dev))
+    assert r.status_code == 201, r.text
+    req_id = r.json()["id"]
+    # Phụ huynh duyệt -> phải gỡ luật block notepad.exe trong apps và KHÔNG thêm vào web.rules
+    r = p.post(f"/requests/{req_id}/decide", {"decision": "approved", "note": "bo mo lai roi"})
+    assert r.status_code == 200, r.text
+    doc = p.get(f"/policy/{did}").json()
+    assert not any(w["domain"] == "notepad.exe" for w in doc["web"]["rules"])
+    app_rules = [a for a in doc["apps"] if a["name"] == "notepad.exe"]
+    assert app_rules and all(a["action"] == "allow" for a in app_rules), app_rules
+
+
+def test_child_view_role_blocked_from_parent_writes():
+    from app.models import Parent
+    p = ParentSession()
+    p.login_ok()
+    db = SessionLocal()
+    try:
+        row = db.query(Parent).filter_by(email=p.email).first()
+        row.role = "child-view"
+        db.commit()
+    finally:
+        db.close()
+    assert p.get("/auth/me").status_code == 200
+    assert p.post("/children", {"name": "Blocked"}).status_code == 403
+    assert p.get("/children").status_code == 403
+
+
+def test_heartbeat_telemetry_hourly_report_and_child_week():
+    p, child, dev = enrolled_parent()
+    c = TestClient(app)
+    r = c.post("/device/heartbeat", json={"used_today_sec": 1200, "policy_version": 1,
+                                          "status": "active"}, headers=dev_headers(dev))
+    assert r.status_code == 200, r.text
+    kids = p.get("/children").json()
+    dinfo = [d for k in kids for d in k["devices"] if d["id"] == dev["device_id"]][0]
+    assert dinfo["online"] is True
+    assert dinfo["last_used_today_sec"] == 1200
+    assert dinfo["last_policy_version"] == 1
+    assert dinfo["last_status"] == "active"
+    assert dinfo["last_seen"].endswith("Z")
+    assert push_events(dev, [ev("app_stop", "word.exe", 600)]).status_code == 201
+    rep = p.get(f"/reports/{dev['device_id']}").json()
+    assert isinstance(rep["hourly_minutes"], list) and len(rep["hourly_minutes"]) == 24
+    assert sum(rep["hourly_minutes"]) == 10.0
+    wk = c.get("/child/week", headers=dev_headers(dev)).json()
+    assert len(wk["days"]) == 7 and wk["days"][-1]["total_app_minutes"] == 10.0
+    assert p.get(f"/reports/{dev['device_id']}?date=not-a-date").status_code == 422
+
+
+def test_change_password_and_totp_lifecycle():
+    p = ParentSession()
+    p.login_ok()
+    new_pw = "NewSecurePass99!"
+    r = p.post("/auth/change-password", {"old_password": PW, "new_password": new_pw})
+    assert r.status_code == 200, r.text
+    assert p.login(password=PW).status_code == 401
+    assert p.login(password=new_pw).status_code == 200
+    # Setup + Enable TOTP
+    r = p.post("/auth/totp/setup", {"password": new_pw})
+    assert r.status_code == 200 and r.json()["secret"], r.text
+    secret = r.json()["secret"]
+    code = pyotp.TOTP(secret).now()
+    r = p.post("/auth/totp/enable", {"password": new_pw, "secret": secret, "code": code})
+    assert r.status_code == 200 and r.json()["totp_enabled"] is True
+    assert p.get("/auth/me").json()["totp_enabled"] is True
+    assert p.login(password=new_pw).status_code == 401  # thiếu TOTP
+    assert p.login(password=new_pw, totp_code=pyotp.TOTP(secret).now()).status_code == 200
+    # Disable TOTP
+    r = p.post("/auth/totp/disable", {"password": new_pw, "totp": pyotp.TOTP(secret).now()})
+    assert r.status_code == 200 and r.json()["totp_enabled"] is False
+
+
+def test_rule_and_request_input_validation():
+    p, child, dev = enrolled_parent()
+    did = dev["device_id"]
+    assert p.post(f"/policy/{did}/web", {"domain": "example.com", "action": "bad"}).status_code == 422
+    assert p.post(f"/policy/{did}/web", {"domain": "not a domain", "action": "block"}).status_code == 422
+    assert p.post(f"/policy/{did}/apps", {"name": "a.exe", "sha256": "short", "action": "block"}).status_code == 422
+    assert p.put(f"/policy/{did}/time", {"quota_weekday_min": -5}).status_code == 422
+    c = TestClient(app)
+    assert c.post("/device/requests", json={"type": "extra_time", "minutes": -10},
+                  headers=dev_headers(dev)).status_code == 422
+
+
+def test_server_report_filters_background_apps_and_domains():
+    p, child, dev = enrolled_parent()
+    now = time.time()
+    events = [
+        ev("app_stop", "chrome.exe", 240, now),
+        ev("app_stop", "backgroundTaskHost.exe", 180, now),
+        ev("app_stop", "GfxDownloadWrapper.exe", 60, now),
+        ev("app_stop", "DismHost.exe", 60, now),
+        ev("app_stop", "updater.exe", 30, now),
+        ev("app_stop", "egui.exe", 30, now),
+        ev("domain_query", "microsoft.com", 0, now),
+        ev("domain_query", "googleapis.com", 0, now),
+        ev("domain_query", "windowsupdate.com", 0, now),
+        ev("domain_query", "intel.com", 0, now),
+        ev("domain_query", "lienlacdientu.vn", 0, now),
+    ]
+    assert push_events(dev, events).status_code == 201
+    rep = p.get(f"/reports/{dev['device_id']}").json()
+    assert [a["app"] for a in rep["top_apps"]] == ["chrome.exe"]
+    assert [d["domain"] for d in rep["top_domains"]] == ["lienlacdientu.vn"]
+
+
 def test_login_rate_limit():
+    from app.main import _rate_buckets
     c = TestClient(app)
     codes = set()
-    for i in range(65):
-        r = c.post("/auth/login", json={"email": f"nobody-{i}@example.com",
-                                        "password": "Whatever123"})
-        codes.add(r.status_code)
-    assert 429 in codes, codes
+    try:
+        for i in range(65):
+            r = c.post("/auth/login", json={"email": f"nobody-{i}@example.com",
+                                            "password": "Whatever123"})
+            codes.add(r.status_code)
+        assert 429 in codes, codes
+    finally:
+        _rate_buckets.clear()

@@ -1061,3 +1061,150 @@ def test_ipc_roundtrip(tmp_path):
             bad.call("echo", x=1)
     finally:
         server.stop()
+
+
+# ---------------------------------------------------------------- regression tests (v2.1 fixes)
+def test_trusted_epoch_survives_reboot_and_sleep_dt_not_counted(tmp_path):
+    from datetime import datetime
+    # Boot 1: uptime lớn (18000s), nhận anchor server lúc 19:00 ngày 16/11
+    c1 = FakeClock(datetime(2026, 11, 16, 19, 0).timestamp())
+    c1.mono = 18000.0
+    store, pm = make_pm(tmp_path)
+    k1, *_ = make_keeper(store, pm, c1)
+    k1.set_server_anchor(c1.wall)
+    k1.tick(0)
+    # Giả lập laptop ngủ 2 giờ (7200s): không được cộng 7200s vào used_today!
+    c1.advance(7200)
+    k1.tick()
+    assert k1.used_today() == 0
+
+    # Boot 2 (sáng hôm sau 08:00 ngày 17/11, monotonic reset về 30s):
+    c2 = FakeClock(datetime(2026, 11, 17, 8, 0).timestamp())
+    c2.mono = 30.0
+    k2, *_ = make_keeper(store, pm, c2)
+    assert k2.effective_date().isoformat() == "2026-11-17"
+    assert abs(k2.trusted_epoch() - c2.wall) < 5
+
+
+def test_add_extra_resets_warning_flags(tmp_path):
+    from datetime import datetime
+    clock = FakeClock(datetime(2026, 11, 16, 10, 0).timestamp())
+    store, pm = make_pm(tmp_path, lambda d: d["time"].update(
+        {"quota_weekday_min": 2, "warn_at_min": [10, 5, 1], "grace_sec": 60}))
+    keeper, _events, warnings, _locks, _alerts = make_keeper(store, pm, clock)
+    keeper.tick(0)
+    clock.advance(65)  # còn 55s -> bắn warning 1 phút
+    keeper.tick()
+    assert warnings.count((55, 1)) >= 1 or any(s == 1 for _, s in warnings)
+    warnings.clear()
+    keeper.add_extra(15)  # còn lại 15p55s > 10p -> reset các cờ cảnh báo
+    assert not store.kv_get(keeper._key("warned_10", keeper.effective_date()))
+    assert not store.kv_get(keeper._key("warned_5", keeper.effective_date()))
+    assert not store.kv_get(keeper._key("warned_1", keeper.effective_date()))
+
+
+def test_dns_safesearch_rfc_owner_and_blocks_https_qtype(dns_setup):
+    proxy, _events = dns_setup
+    q = ask(proxy)
+    resp = q(dns_query("www.google.com", qtype=1))
+    # Bản ghi đầu tiên: CNAME (0xC00C -> forcesafesearch.google.com)
+    # Bản ghi thứ hai (A): owner name phải là forcesafesearch.google.com (KHÔNG 0xC00C)
+    _, _, qend = parse_qname(resp)
+    cname_ptr, cname_type, _, _, cname_rdlen = struct.unpack_from("!HHHIH", resp, qend)
+    assert cname_ptr == 0xC00C and cname_type == 5
+    a_off = qend + 12 + cname_rdlen
+    assert resp[a_off:a_off + 2] != b"\xc0\x0c", "A record owner must be CNAME target, not alias"
+    assert resp[a_off:].startswith(encode_qname("forcesafesearch.google.com"))
+    # Truy vấn HTTPS (65) / SVCB (64) phải trả NODATA rỗng (không forward lộ IP thật)
+    for qtype in (64, 65):
+        r = q(dns_query("www.google.com", qtype=qtype))
+        assert struct.unpack_from("!H", r, 2)[0] & 0xF == 0  # NOERROR
+        assert struct.unpack_from("!H", r, 6)[0] == 0        # ancount = 0
+
+
+def test_execute_command_idempotent_prevents_double_grant(tmp_path):
+    store, pm = make_pm(tmp_path)
+    ctl = AgentController(store, pm, client=None)
+    cmd = {"id": 99, "type": "grant_extra", "payload": {"minutes": 15}}
+    ctl.execute_command(cmd)
+    ctl.execute_command(cmd)  # nhận trùng từ WS + heartbeat -> chỉ cộng 1 lần
+    assert ctl.keeper.extra_today() == 900
+
+
+def test_tray_helpers_consistency_requests_and_truncation():
+    from agent.tray import (_fmt_local_ts, _truncate_notify, request_lines,
+                            status_line, status_numbers)
+    st = {"used_min": 13.6, "limit_min": 20.0, "remaining_min": 6.4}
+    used_i, limit_i, rem_i = status_numbers(st)
+    assert (used_i, limit_i, rem_i) == (13, 20, 7)
+    assert "Còn lại: 7 phút" in status_line(st)
+    long_text = "A" * 400
+    assert len(_truncate_notify(long_text, 250)) == 250
+    assert _fmt_local_ts("2026-11-26T10:00:00Z")
+    lines = request_lines([
+        {"type": "extra_time", "minutes": 15, "status": "approved",
+         "reason": "sap xong bai", "decision_note": "ok con",
+         "created_at": "2026-11-26T10:00:00Z"},
+    ])
+    assert any("Xin thêm 15 phút" in ln and "Bố mẹ đã đồng ý" in ln and "ok con" in ln
+               for ln in lines)
+
+
+def test_ipc_send_request_emits_unlock_request_event():
+    import agent.service as svc
+    rt = svc.build_runtime()
+    res = rt["ipc"].handlers["send_request"]({
+        "type": "extra_time", "minutes": 15, "reason": "hoc bai"
+    })
+    assert res["queued"] is True or res["sent"] is True
+    evs = rt["store"].pop_queued_events(50)
+    assert any(e["type"] == "unlock_request" and e["subject"] == "+15m" for e in evs)
+
+
+def test_audit_summary_nested_policy_and_nt6_portals():
+    from agent.tray import _change_summary
+    from shared.contract import default_schedule, is_never_blocked
+    old = {"time": {"quota_weekday_min": 90, "schedule": default_schedule()},
+           "apps": [], "web": {"safesearch": True, "rules": []}}
+    sched2 = default_schedule()
+    sched2[0][0] = 1
+    new = {"time": {"quota_weekday_min": 60, "schedule": sched2},
+           "apps": [{"name": "game.exe"}], "web": {"safesearch": False, "rules": [{"domain": "x.com"}]}}
+    s = _change_summary(old, new)
+    assert "quota_weekday_min: 90 → 60" in s
+    assert "lịch tuần 7×48 đã thay đổi" in s
+    assert "[0, 0, 0" not in s
+    assert is_never_blocked("chinhphu.vn") and is_never_blocked("tongdai111.vn")
+
+
+def test_background_processes_and_domains_filtered_from_stats(dns_setup):
+    from shared.contract import is_background_domain, is_system_process
+    # Tiến trình chạy ngầm thực tế từ máy trẻ Windows 10 Home phải bị lọc
+    for noisy_app in ("backgroundTaskHost.exe", "GfxDownloadWrapper.exe",
+                      "cleanmgr.exe", "DismHost.exe", "updater.exe",
+                      "userinit.exe", "egui.exe", "SomeAppUpdater.exe"):
+        assert is_system_process(noisy_app), noisy_app
+    # Ứng dụng trẻ dùng thật phải được giữ nguyên
+    for real_app in ("chrome.exe", "notepad.exe", "msedge.exe", "word.exe", "game.exe"):
+        assert not is_system_process(real_app), real_app
+
+    # Tên miền chạy ngầm của Windows/Google API/Intel/CDN phải bị lọc
+    for noisy_dom in ("microsoft.com", "settings-win.data.microsoft.com",
+                      "googleapis.com", "gstatic.com", "msn.com", "intel.com",
+                      "live.com", "windows.com", "windowsupdate.com",
+                      "clients2.google.com", "dl.google.com", "1.1.168.192.in-addr.arpa"):
+        assert is_background_domain(noisy_dom), noisy_dom
+    # Trang trẻ truy cập thật phải được giữ nguyên
+    for real_dom in ("google.com", "www.google.com", "lienlacdientu.vn",
+                     "hocmai.vn", "youtubekids.com", "vnexpress.net"):
+        assert not is_background_domain(real_dom), real_dom
+
+    # DnsProxy vẫn phân giải bình thường nhưng KHÔNG ghi domain_query cho miền chạy ngầm
+    proxy, events = dns_setup
+    q = ask(proxy)
+    q(dns_query("settings-win.data.microsoft.com"))
+    q(dns_query("update.googleapis.com"))
+    q(dns_query("lienlacdientu.vn"))
+    queried = [s for t, s in events if t == "domain_query"]
+    assert "lienlacdientu.vn" in queried
+    assert not any("microsoft" in d or "googleapis" in d for d in queried)

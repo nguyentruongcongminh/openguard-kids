@@ -103,6 +103,7 @@ def bump_policy(db, device, mutate, actor: str, ip, audit_fn) -> dict:
     old = copy.deepcopy(row.document)
     doc = copy.deepcopy(row.document)
     mutate(doc)
+    doc["updated_by"] = actor
     doc.pop("signature", None)
     row.document = doc
     row.version += 1

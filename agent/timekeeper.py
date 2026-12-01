@@ -9,6 +9,7 @@ nếu chưa có mốc server thì dùng giờ hệ thống nhưng NGÀY HIỆU L
 from __future__ import annotations
 
 import ctypes
+import os
 import time
 from datetime import date, datetime
 from typing import Callable
@@ -43,19 +44,112 @@ def idle_seconds() -> float:
         return 0.0
 
 
-def is_locked() -> bool:
+def _current_session_id() -> int:
     try:
-        import win32service
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        sid = wintypes.DWORD(0)
+        if k32.ProcessIdToSessionId(k32.GetCurrentProcessId(), ctypes.byref(sid)):
+            return int(sid.value)
+    except Exception:
+        pass
+    return 0
 
-        desktop = win32service.OpenInputDesktop(0, False, 0x0001)
+
+def _wts_session_locked() -> bool | None:
+    """Hỏi Windows Terminal Services trạng thái khóa phiên (Windows 8/10/11).
+    Dùng ctypes.Structure đúng chuẩn C ABI của WTSINFOEXW (có căn lề 8 byte
+    cho LARGE_INTEGER trên x64 nên Data bắt đầu ở offset 8). Trả True/False
+    nếu hỏi được; None nếu môi trường không cho phép để lùi về desktop API."""
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _WtsInfoExLevel1W(ctypes.Structure):
+            _fields_ = [
+                ("SessionId", wintypes.ULONG),
+                ("SessionState", ctypes.c_int),
+                ("SessionFlags", ctypes.c_long),
+                ("WinStationName", wintypes.WCHAR * 33),
+                ("UserName", wintypes.WCHAR * 21),
+                ("DomainName", wintypes.WCHAR * 18),
+                ("LogonTime", ctypes.c_longlong),
+                ("ConnectTime", ctypes.c_longlong),
+                ("DisconnectTime", ctypes.c_longlong),
+                ("LastInputTime", ctypes.c_longlong),
+                ("CurrentTime", ctypes.c_longlong),
+                ("IncomingBytes", wintypes.DWORD),
+                ("OutgoingBytes", wintypes.DWORD),
+                ("IncomingFrames", wintypes.DWORD),
+                ("OutgoingFrames", wintypes.DWORD),
+                ("IncomingCompressedBytes", wintypes.DWORD),
+                ("OutgoingCompressedBytes", wintypes.DWORD),
+            ]
+
+        class _WtsInfoExW(ctypes.Structure):
+            _fields_ = [
+                ("Level", wintypes.DWORD),
+                ("Data", _WtsInfoExLevel1W),
+            ]
+
+        wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        buf = ctypes.c_void_p()
+        size = wintypes.DWORD(0)
+        # WTS_CURRENT_SERVER_HANDLE=0, WTS_CURRENT_SESSION=-1, WTSSessionInfoEx=25
+        ok = wts.WTSQuerySessionInformationW(0, -1, 25, ctypes.byref(buf), ctypes.byref(size))
+        if not ok or not buf.value:
+            return None
         try:
-            name = win32service.GetUserObjectInformation(desktop, win32service.UOI_NAME)
+            if size.value < ctypes.sizeof(_WtsInfoExW):
+                return None
+            info = ctypes.cast(buf, ctypes.POINTER(_WtsInfoExW)).contents
+            # SessionFlags: 0 = WTS_SESSIONSTATE_LOCK, 1 = WTS_SESSIONSTATE_UNLOCK
+            if info.Level == 1 and info.Data.SessionFlags in (0, 1):
+                return info.Data.SessionFlags == 0
         finally:
-            try:
-                win32service.CloseDesktop(desktop)
-            except Exception:
-                pass
-        return isinstance(name, str) and name.lower() != "default"
+            wts.WTSFreeMemory(buf)
+    except Exception:
+        pass
+    return None
+
+
+def is_locked() -> bool:
+    if os.name != "nt":
+        return False
+    wts_state = _wts_session_locked()
+    if wts_state is not None:
+        return wts_state
+    try:
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        u32.OpenInputDesktop.restype = wintypes.HANDLE
+        u32.GetUserObjectInformationW.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        u32.GetUserObjectInformationW.restype = wintypes.BOOL
+        u32.CloseDesktop.argtypes = [wintypes.HANDLE]
+        u32.CloseDesktop.restype = wintypes.BOOL
+
+        hdesk = u32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+        if not hdesk:
+            err = ctypes.get_last_error()
+            # Trong phiên người dùng (session != 0), tài khoản Standard User
+            # không mở được secure desktop (Winlogon khi khóa máy) -> err=5
+            # (ERROR_ACCESS_DENIED) nghĩa là màn hình đang bị khóa.
+            if err == 5 and _current_session_id() != 0:
+                return True
+            return False
+        try:
+            buf = ctypes.create_unicode_buffer(256)
+            needed = wintypes.DWORD(0)
+            if not u32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+                return False
+            return buf.value.lower() != "default"
+        finally:
+            u32.CloseDesktop(hdesk)
     except Exception:
         return False
 
@@ -89,17 +183,21 @@ class TimeKeeper:
         self._last_lock_mono = -1e18
         self._last_alert_mono = -1e18
         self._grace_start_mono = None
+        # Mốc giờ server + monotonic CHỈ giữ trong bộ nhớ tiến trình hiện tại:
+        # sau khi reboot, time.monotonic() đặt lại về 0 nên nếu đọc anchor_mono
+        # của phiên khởi động trước sẽ khiến đồng hồ nhảy lùi về hôm qua, hỏng
+        # lịch 7x48 và không reset quota sang ngày mới.
+        self._anchor_server_ts: float | None = None
+        self._anchor_mono: float | None = None
 
     # ------------------------------------------------------------ thời gian đáng tin
     def set_server_anchor(self, server_ts: float) -> None:
-        self.store.kv_set("anchor_server_ts", float(server_ts))
-        self.store.kv_set("anchor_mono", self._mono())
+        self._anchor_server_ts = float(server_ts)
+        self._anchor_mono = self._mono()
 
     def trusted_epoch(self) -> float:
-        anchor_ts = self.store.kv_get("anchor_server_ts")
-        anchor_mono = self.store.kv_get("anchor_mono")
-        if anchor_ts is not None and anchor_mono is not None:
-            return _f(anchor_ts) + (self._mono() - _f(anchor_mono))
+        if self._anchor_server_ts is not None and self._anchor_mono is not None:
+            return self._anchor_server_ts + (self._mono() - self._anchor_mono)
         return self._wall()
 
     def trusted_now(self) -> datetime:
@@ -235,8 +333,13 @@ class TimeKeeper:
         fired: list[str] = []
         mono_now = self._mono()
         wall_now = self._wall()
-        if dt is None:
+        auto_dt = dt is None
+        if auto_dt:
             dt = 0.0 if self._last_mono is None else max(0.0, mono_now - self._last_mono)
+            # Khi máy vừa ngủ/thức dậy, monotonic tăng hàng giờ nhưng trẻ
+            # không sử dụng máy -> không cộng khoảng ngủ (>120s) vào quota.
+            if dt > 120.0:
+                dt = 0.0
         # --- chống chỉnh đồng hồ: so độ trôi tường vs monotonic
         if self._last_mono is not None and self._last_wall is not None:
             mono_delta = mono_now - self._last_mono
@@ -254,6 +357,20 @@ class TimeKeeper:
                             except Exception:
                                 pass
                         fired.append("clock_tamper")
+        else:
+            # Lần tick đầu sau khi khởi động lại: nếu giờ tường lùi quá 120s so
+            # với tick cuối trước khi tắt máy -> nghi chỉnh đồng hồ BIOS/Windows.
+            last_wall = self.store.kv_get("last_tick_wall")
+            if last_wall is not None and wall_now - _f(last_wall) < -120:
+                self._last_alert_mono = mono_now
+                if self.on_alert:
+                    try:
+                        self.on_alert("clock_tamper", {
+                            "skew_seconds": round(wall_now - _f(last_wall)),
+                            "wall_now": wall_now})
+                    except Exception:
+                        pass
+                fired.append("clock_tamper")
         self._accumulate_offline(mono_now, wall_now)
         self._last_mono = mono_now
         self._last_wall = wall_now
@@ -316,6 +433,17 @@ class TimeKeeper:
         key = self._key("extra_seconds", day)
         self.store.kv_set(key, self.extra_today(day) + int(_f(minutes) * 60))
         self._grace_start_mono = None
+        # Xóa cờ cảnh báo cho các mốc đã vượt lại để trẻ tiếp tục nhận cảnh
+        # báo 10/5/1 phút khi phần giờ cộng thêm sắp hết.
+        new_rem = self.remaining_seconds(day)
+        t = self.pm.time_cfg()
+        for stage in t.get("warn_at_min", [10, 5, 1]):
+            try:
+                s = int(stage)
+            except (TypeError, ValueError):
+                continue
+            if new_rem > s * 60:
+                self.store.kv_set(self._key(f"warned_{s}", day), "")
         self._emit("override_granted", f"+{int(_f(minutes))}m")
 
     def apply_break(self, minutes: float = 15) -> None:

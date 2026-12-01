@@ -8,17 +8,21 @@
   Báo chặn nhầm, Nhật ký thay đổi luật của phụ huynh.
 """
 import json
+import os
 import queue
 import sys
 import threading
 import time
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 try:
-    from .client import ServerClient  # noqa: F401  (giữ tương thích import cũ)
-    from .config import TRAY_INFO_PATH, load_tray_info
-    from .ipc import IPCClient
+    from agent.client import ServerClient  # noqa: F401  (giữ tương thích import cũ)
+    from agent.config import TRAY_INFO_PATH, load_tray_info
+    from agent.ipc import IPCClient
 except ImportError:
     from config import TRAY_INFO_PATH, load_tray_info
     from ipc import IPCClient
@@ -28,7 +32,7 @@ except ImportError:
 # Khong import duoc thi bo qua pulse - service tu lui ve cach do cuc bo.
 try:
     try:
-        from .timekeeper import idle_seconds, is_locked
+        from agent.timekeeper import idle_seconds, is_locked
     except ImportError:
         from timekeeper import idle_seconds, is_locked
 except Exception:
@@ -47,6 +51,19 @@ def fmt_minutes(minutes) -> str:
     return f"{hours} giờ {mins} phút" if hours else f"{mins} phút"
 
 
+def status_numbers(status: dict) -> tuple[int, int, int]:
+    """Trả (used_i, limit_i, rem_i) nhất quán để used_i + rem_i == limit_i."""
+    try:
+        used_i = max(0, int(float(status.get("used_min", 0) or 0)))
+    except (TypeError, ValueError):
+        used_i = 0
+    try:
+        limit_i = max(0, int(float(status.get("limit_min", 0) or 0)))
+    except (TypeError, ValueError):
+        limit_i = 0
+    return used_i, limit_i, max(0, limit_i - used_i)
+
+
 def status_line(status: dict) -> str:
     if status.get("paused_today"):
         return "Hôm nay phụ huynh đã tạm dừng giới hạn giờ."
@@ -55,18 +72,34 @@ def status_line(status: dict) -> str:
     # Hien thi nhat quan: cat le tung so rieng le lam da-dung + con-lai khong
     # bang han muc (vd dung 13.6/20 -> "13" va "6"). Tinh so con lai tu hai
     # so nguyen da hien thi de tong luc nao cung khop (13 + 7 = 20).
-    try:
-        used_i = int(float(status.get("used_min", 0) or 0))
-    except (TypeError, ValueError):
-        used_i = 0
-    try:
-        limit_i = int(float(status.get("limit_min", 0) or 0))
-    except (TypeError, ValueError):
-        limit_i = 0
-    rem_i = max(0, limit_i - used_i)
-    return (f"Hôm nay con đã dùng {fmt_minutes(used_i)} / "
+    used_i, limit_i, rem_i = status_numbers(status)
+    line = (f"Hôm nay con đã dùng {fmt_minutes(used_i)} / "
             f"{fmt_minutes(limit_i)}. "
             f"Còn lại: {fmt_minutes(rem_i)}.")
+    if status.get("policy_stale"):
+        line += f" (Mất kết nối máy chủ {status.get('offline_days', 0)} ngày — tạm mở giới hạn giờ.)"
+    return line
+
+
+def _fmt_local_ts(raw) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        if s.endswith("Z"):
+            dt = datetime.fromisoformat(s[:-1]).replace(tzinfo=timezone.utc).astimezone()
+            return dt.strftime("%Y-%m-%d %H:%M")
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is not None:
+            return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return s[:16].replace("T", " ")
+
+
+def _truncate_notify(text: str, limit: int) -> str:
+    s = str(text or "")
+    return s if len(s) <= limit else (s[: max(1, limit - 1)] + "…")
 
 
 def today_lines(today: dict) -> list[str]:
@@ -109,14 +142,38 @@ def week_lines(week: dict) -> list[str]:
 
 
 def _change_summary(old, new) -> str:
-    """Tóm tắt thay đổi cũ -> mới cho nhật ký của trẻ (NT5): tối đa 3 khóa."""
-    if isinstance(old, dict) and isinstance(new, dict):
-        parts = []
-        for k in sorted(set(old) | set(new)):
-            if old.get(k) != new.get(k):
-                parts.append(f"{k}: {old.get(k)} → {new.get(k)}")
-        return "; ".join(parts[:3])
-    return ""
+    """Tóm tắt thay đổi cũ -> mới dễ đọc cho nhật ký của trẻ (NT5):
+    đào sâu vào time/web/apps và rút gọn ma trận lịch 7x48 thay vì in 336 số 0/1."""
+    if not (isinstance(old, dict) and isinstance(new, dict)):
+        return ""
+    parts = []
+    for k in sorted(set(old) | set(new)):
+        if k in ("updated_by", "issued_at", "signature", "version"):
+            continue
+        ov, nv = old.get(k), new.get(k)
+        if ov == nv:
+            continue
+        if k == "time" and isinstance(ov, dict) and isinstance(nv, dict):
+            for tk in sorted(set(ov) | set(nv)):
+                if ov.get(tk) == nv.get(tk):
+                    continue
+                if tk == "schedule":
+                    parts.append("lịch tuần 7×48 đã thay đổi")
+                else:
+                    parts.append(f"{tk}: {ov.get(tk)} → {nv.get(tk)}")
+        elif k == "web" and isinstance(ov, dict) and isinstance(nv, dict):
+            for wk in sorted(set(ov) | set(nv)):
+                if wk == "blocked_domains" or ov.get(wk) == nv.get(wk):
+                    continue
+                if wk == "rules":
+                    parts.append(f"luật web: {len(ov.get(wk) or [])} → {len(nv.get(wk) or [])} mục")
+                else:
+                    parts.append(f"web.{wk}: {ov.get(wk)} → {nv.get(wk)}")
+        elif k == "apps" and isinstance(ov, list) and isinstance(nv, list):
+            parts.append(f"luật ứng dụng: {len(ov)} → {len(nv)} mục")
+        else:
+            parts.append(f"{k}: {ov} → {nv}")
+    return "; ".join(parts[:4])
 
 
 def audit_lines(rows: list) -> list[str]:
@@ -124,7 +181,7 @@ def audit_lines(rows: list) -> list[str]:
               "request.decide": "phản hồi yêu cầu của con", "consent.pairing": "ghép đôi thiết bị"}
     out = []
     for r in rows or []:
-        when = str(r.get("ts") or "")[:16].replace("T", " ")
+        when = _fmt_local_ts(r.get("ts"))
         what = labels.get(r.get("action"), r.get("action"))
         line = f"{when} — {r.get('actor', '')} đã {what}."
         summary = _change_summary(r.get("old"), r.get("new"))
@@ -136,14 +193,49 @@ def audit_lines(rows: list) -> list[str]:
     return out or ["Chưa có thay đổi nào."]
 
 
+def request_lines(rows: list) -> list[str]:
+    """Danh sách yêu cầu của trẻ và phản hồi của bố mẹ (NT3)."""
+    st_labels = {"pending": "Đang chờ bố mẹ", "approved": "Bố mẹ đã đồng ý",
+                 "rejected": "Bố mẹ chưa đồng ý"}
+    out = []
+    for r in rows or []:
+        when = _fmt_local_ts(r.get("created_at"))
+        if r.get("type") == "extra_time":
+            what = f"Xin thêm {r.get('minutes') or 15} phút"
+        elif r.get("type") == "false_block":
+            what = f"Báo chặn nhầm: {r.get('subject') or '?'}"
+        else:
+            what = str(r.get("type") or "")
+        verdict = st_labels.get(r.get("status"), str(r.get("status") or ""))
+        line = f"{when} — {what} → {verdict}"
+        if r.get("reason"):
+            line += f"\n   Lý do của con: {r['reason']}"
+        if r.get("decision_note"):
+            line += f"\n   Phản hồi của bố mẹ: {r['decision_note']}"
+        out.append(line)
+    return out or ["Con chưa gửi yêu cầu nào."]
+
+
 # ------------------------------------------------------------------ lõi giao tiếp IPC
 class TrayCore:
     def __init__(self, cfg):
         self.cfg = cfg
         self.ipc = IPCClient(cfg.get("ipc_token", ""), info_path=TRAY_INFO_PATH)
 
+    def _sync_token(self):
+        info = load_tray_info()
+        if info.get("ipc_token"):
+            self.cfg = info
+            self.ipc.token = info["ipc_token"]
+
     def call(self, method, **params):
-        return self.ipc.call(method, **params)
+        try:
+            return self.ipc.call(method, **params)
+        except Exception:
+            # Nếu service vừa khởi động lại và cập nhật tray.json -> nạp lại token
+            # rồi thử lại đúng 1 lần.
+            self._sync_token()
+            return self.ipc.call(method, **params)
 
     def status(self):
         return self.call("get_status")
@@ -164,6 +256,9 @@ class TrayCore:
     def send_false_block(self, subject, reason=""):
         return self.call("send_request", type="false_block", subject=subject,
                          reason=reason)
+
+    def requests(self):
+        return self.call("get_requests") or []
 
     def audit(self):
         return self.call("get_audit") or []
@@ -311,9 +406,51 @@ def _make_icon_image():
     return img
 
 
+def _acquire_single_instance_mutex():
+    """Đảm bảo chỉ chạy 1 tiến trình Tray trong mỗi phiên đăng nhập Windows
+    (tránh hai bản Tray tranh nhau lấy thông báo IPC)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        handle = k32.CreateMutexW(None, False, "Local\\OpenGuardKidsTray")
+        if not handle:
+            return None
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        return handle
+    except Exception:
+        return None
+
+
+def _wait_for_tray_info(timeout: float = 30.0, interval: float = 0.5) -> dict:
+    """Chờ service khởi động xong và ghi tray.json khi máy vừa bật lên
+    (tránh race condition lúc đăng nhập Windows: Tray mở trước khi WinSW
+    khởi động xong Python service -> tưởng nhầm là chưa ghép đôi)."""
+    cfg = load_tray_info()
+    if cfg.get("paired") and cfg.get("port"):
+        return cfg
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        cfg = load_tray_info()
+        if cfg.get("paired") and cfg.get("port"):
+            return cfg
+    return cfg
+
+
 # ------------------------------------------------------------------ giao diện
 def run_tray() -> int:
-    cfg = load_tray_info()
+    mutex = _acquire_single_instance_mutex()
+    if mutex is False:
+        return 0  # đã có một bản Tray đang chạy trong phiên này
+
+    cfg = _wait_for_tray_info(timeout=30.0)
     core = TrayCore(cfg)
     child_name = cfg.get("child_name") or "bạn nhỏ"
 
@@ -322,8 +459,9 @@ def run_tray() -> int:
         from tkinter import ttk
         root = tk.Tk()
         root.title("OpenGuard Kids — Người Bạn Đồng Hành")
-        ttk.Label(root, text="Máy chưa được ghép đôi — hãy chạy enroll.py với mã do "
-                             "phụ huynh tạo trên dashboard.", padding=24).pack()
+        ttk.Label(root, text="Máy chưa được ghép đôi hoặc dịch vụ OpenGuard Kids chưa chạy.\n"
+                             "Hãy kiểm tra dịch vụ OpenGuardKidsAgent (hoặc chạy enroll.py).",
+                  padding=24, justify="left").pack()
         root.mainloop()
         return 0
 
@@ -344,17 +482,43 @@ def run_tray() -> int:
     actions: queue.Queue = queue.Queue()
     last_block_subject = {"value": ""}
 
-    def window(title, build):
+    def window(title, build, size=None):
         win = tk.Toplevel(root)
         win.title(title)
-        win.minsize(430, 320)
+        win.minsize(450, 320)
+        if size:
+            win.geometry(size)
         build(win)
         win.lift()
         return win
 
+    def scrollable_body(win):
+        """Khung có thanh cuộn dọc — danh sách dài không tràn khỏi màn laptop."""
+        outer = ttk.Frame(win)
+        outer.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer, highlightthickness=0)
+        vbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        inner = ttk.Frame(canvas, padding=(14, 10))
+        inner_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=vbar.set)
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(inner_id, width=e.width))
+
+        def _on_wheel(ev):
+            try:
+                canvas.yview_scroll(int(-1 * (ev.delta / 120)), "units")
+            except Exception:
+                pass
+
+        canvas.bind("<MouseWheel>", _on_wheel)
+        inner.bind("<MouseWheel>", _on_wheel)
+        canvas.pack(side="left", fill="both", expand=True)
+        vbar.pack(side="right", fill="y")
+        return inner
+
     note_windows: dict = {}
 
-    def show_message(title, text, key=None):
+    def show_message(title, text, key=None, report_subject=None):
         """Thông báo KHÔNG chặn (non-modal): cửa sổ thường + nút Đóng.
         Tuyệt đối không dùng messagebox ở tray — hộp thoại modal chờ bấm
         OK từng làm đứt nhịp sống của tray (CHẶN C1, review 3).
@@ -374,53 +538,148 @@ def run_tray() -> int:
                 pass
 
         def build(win):
-            label = ttk.Label(win, text=text, padding=(16, 14), wraplength=400,
+            label = ttk.Label(win, text=text, padding=(16, 14), wraplength=420,
                               justify="left")
             label.pack(anchor="w")
-            ttk.Button(win, text="Đã hiểu", command=win.destroy).pack(
-                anchor="e", padx=14, pady=(0, 12))
+            btns = ttk.Frame(win, padding=(14, 0, 14, 12))
+            btns.pack(fill="x")
+            if report_subject:
+                def _go_report():
+                    last_block_subject["value"] = report_subject
+                    win.destroy()
+                    report_block()
+                ttk.Button(btns, text="Báo chặn nhầm", command=_go_report).pack(side="left")
+            ttk.Button(btns, text="Đã hiểu", command=win.destroy).pack(side="right")
             note_windows[key] = (win, label)
         win = window(title, build)
-        win.minsize(380, 140)
+        win.minsize(400, 150)
         return win
 
     def show_status():
         def build(win):
-            try:
-                st = core.status()
-                text = status_line(st)
-                remain = fmt_minutes(st.get("remaining_min", 0))
-            except Exception:
-                text, remain = "Chưa kết nối được với dịch vụ OpenGuard Kids.", "—"
             ttk.Label(win, text=f"Xin chào, {child_name}", font=("Segoe UI", 14, "bold"),
                       padding=(16, 12, 16, 0)).pack(anchor="w")
             ttk.Label(win, text="Thời gian còn lại hôm nay:", padding=(16, 8, 16, 0)).pack(anchor="w")
-            ttk.Label(win, text=remain, font=("Segoe UI", 30, "bold"),
-                      padding=(16, 0, 16, 4)).pack(anchor="w")
-            ttk.Label(win, text=text, padding=(16, 0, 16, 16), wraplength=400).pack(anchor="w")
-        window("OpenGuard Kids — Thời gian còn lại", build)
+            lbl_remain = ttk.Label(win, text="—", font=("Segoe UI", 28, "bold"),
+                                   padding=(16, 0, 16, 4))
+            lbl_remain.pack(anchor="w")
+            bar = tk.Canvas(win, height=18, highlightthickness=0)
+            bar.pack(fill="x", padx=16, pady=(2, 6))
+            lbl_detail = ttk.Label(win, text="", padding=(16, 0, 16, 12), wraplength=420,
+                                   justify="left")
+            lbl_detail.pack(anchor="w")
+
+            def _refresh():
+                if not win.winfo_exists():
+                    return
+                try:
+                    st = core.status()
+                    used_i, limit_i, rem_i = status_numbers(st)
+                    text = status_line(st)
+                    if st.get("paused_today"):
+                        remain = "Không giới hạn hôm nay"
+                        ratio = 0.0
+                    elif st.get("break_left_sec", 0) > 0:
+                        remain = f"Nghỉ {fmt_minutes(st['break_left_sec'] / 60)}"
+                        ratio = 0.0
+                    else:
+                        remain = fmt_minutes(rem_i)
+                        ratio = min(1.0, used_i / limit_i) if limit_i > 0 else 1.0
+                except Exception:
+                    text, remain, ratio = "Chưa kết nối được với dịch vụ OpenGuard Kids.", "—", 0.0
+                lbl_remain.config(text=remain)
+                lbl_detail.config(text=text)
+                bar.delete("all")
+                w = max(200, bar.winfo_width() or 380)
+                bar.create_rectangle(0, 2, w, 16, fill="#e2e8f0", outline="")
+                color = "#b91c1c" if ratio >= 0.9 else ("#d97706" if ratio >= 0.75 else "#2563eb")
+                if ratio > 0:
+                    bar.create_rectangle(0, 2, int(w * ratio), 16, fill=color, outline="")
+                win.after(5000, _refresh)
+
+            _refresh()
+        window("OpenGuard Kids — Thời gian còn lại", build, size="460x260")
+
+    def _draw_hbar_list(parent, items, label_key, val_key, val_fmt, bar_color):
+        max_v = max((float(x.get(val_key) or 0) for x in items), default=1.0) or 1.0
+        for item in items:
+            row = ttk.Frame(parent)
+            row.pack(fill="x", pady=2)
+            val = float(item.get(val_key) or 0)
+            ttk.Label(row, text=f"{item.get(label_key, '')} ({val_fmt(val)})",
+                      wraplength=410, justify="left").pack(anchor="w")
+            c = tk.Canvas(row, height=12, highlightthickness=0)
+            c.pack(fill="x", pady=(1, 3))
+            c.create_rectangle(0, 1, 390, 11, fill="#e2e8f0", outline="")
+            fill_w = max(4, int(390 * min(1.0, val / max_v))) if val > 0 else 0
+            if fill_w:
+                c.create_rectangle(0, 1, fill_w, 11, fill=bar_color, outline="")
 
     def show_today():
         def build(win):
+            body = scrollable_body(win)
             try:
-                lines = today_lines(core.today())
+                data = core.today()
+                used_i, limit_i, _rem_i = status_numbers(data)
+                ttk.Label(body, text=status_line(data), font=("Segoe UI", 10, "bold"),
+                          wraplength=420, justify="left").pack(anchor="w", pady=(0, 6))
+                # Thanh tiến trình thời lượng sử dụng hôm nay (F3 minh họa trực quan)
+                pbar = tk.Canvas(body, height=18, highlightthickness=0)
+                pbar.pack(fill="x", pady=(0, 8))
+                pbar.create_rectangle(0, 2, 390, 16, fill="#e2e8f0", outline="")
+                ratio = min(1.0, used_i / limit_i) if limit_i > 0 else 0.0
+                if ratio > 0:
+                    col = "#b91c1c" if ratio >= 0.9 else ("#d97706" if ratio >= 0.75 else "#16a34a")
+                    pbar.create_rectangle(0, 2, max(4, int(390 * ratio)), 16, fill=col, outline="")
+                blocks = data.get("blocks") or {}
+                ttk.Label(body, text=(f"Ứng dụng bị chặn: {blocks.get('blocked_app', 0)} lần   ·   "
+                                      f"Trang web bị chặn: {blocks.get('blocked_domain', 0)} lần"),
+                          wraplength=420, justify="left").pack(anchor="w", pady=(0, 8))
+                if data.get("top_apps"):
+                    ttk.Label(body, text="Ứng dụng con dùng nhiều nhất hôm nay:",
+                              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(4, 2))
+                    _draw_hbar_list(body, data["top_apps"], "app", "minutes",
+                                    fmt_minutes, "#2563eb")
+                if data.get("top_domains"):
+                    ttk.Label(body, text="Trang web con vào nhiều nhất hôm nay:",
+                              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(8, 2))
+                    _draw_hbar_list(body, data["top_domains"], "domain", "queries",
+                                    lambda v: f"{int(v)} lần", "#0d9488")
+                ttk.Label(body, text="Bố mẹ và con đều nhìn thấy cùng báo cáo này.",
+                          foreground="#475569", padding=(0, 10, 0, 4)).pack(anchor="w")
             except Exception:
-                lines = ["Chưa kết nối được với dịch vụ OpenGuard Kids."]
-            for line in lines:
-                ttk.Label(win, text=line, padding=(16, 3), wraplength=420,
-                          justify="left").pack(anchor="w")
-        window("Hôm nay em đã dùng gì", build)
+                ttk.Label(body, text="Chưa kết nối được với dịch vụ OpenGuard Kids.",
+                          padding=(4, 8)).pack(anchor="w")
+        window("Hôm nay em đã dùng gì", build, size="480x460")
 
     def show_week():
         def build(win):
+            body = scrollable_body(win)
             try:
-                lines = week_lines(core.week())
+                wk = core.week()
+                days = wk.get("days") or []
+                if days:
+                    ttk.Label(body, text="Biểu đồ 7 ngày gần nhất (phút sử dụng):",
+                              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(0, 4))
+                    chart = tk.Canvas(body, width=400, height=130, highlightthickness=0)
+                    chart.pack(fill="x", pady=(0, 8))
+                    max_m = max((float(d.get("used_min") or 0) for d in days), default=1.0) or 1.0
+                    col_w = 54
+                    for i, d in enumerate(days):
+                        u = float(d.get("used_min") or 0)
+                        h = max(3, int(85 * u / max_m)) if u > 0 else 2
+                        x0 = 10 + i * col_w
+                        y1 = 105
+                        chart.create_rectangle(x0, y1 - h, x0 + 34, y1, fill="#2563eb", outline="")
+                        chart.create_text(x0 + 17, y1 - h - 8, text=str(int(round(u))), font=("Segoe UI", 8))
+                        chart.create_text(x0 + 17, y1 + 12, text=str(d.get("date", ""))[5:], font=("Segoe UI", 8))
+                for line in week_lines(wk):
+                    ttk.Label(body, text=line, padding=(0, 2), wraplength=420,
+                              justify="left").pack(anchor="w")
             except Exception:
-                lines = ["Chưa kết nối được với dịch vụ OpenGuard Kids."]
-            for line in lines:
-                ttk.Label(win, text=line, padding=(16, 3), wraplength=420,
-                          justify="left").pack(anchor="w")
-        window("Tuần này em đã dùng gì", build)
+                ttk.Label(body, text="Chưa kết nối được với dịch vụ OpenGuard Kids.",
+                          padding=(4, 8)).pack(anchor="w")
+        window("Tuần này em đã dùng gì", build, size="480x480")
 
     def ask_extra():
         def build(win):
@@ -471,35 +730,53 @@ def run_tray() -> int:
                 row=2, column=0, columnspan=2, sticky="ew", padx=14, pady=12)
         window("Con nghĩ bị chặn nhầm", build)
 
+    def show_requests():
+        def build(win):
+            body = scrollable_body(win)
+            try:
+                lines = request_lines(core.requests())
+            except Exception:
+                lines = ["Chưa kết nối được với dịch vụ OpenGuard Kids."]
+            for line in lines[:30]:
+                ttk.Label(body, text=line, padding=(0, 4), wraplength=420,
+                          justify="left").pack(anchor="w")
+        window("Yêu cầu của con và phản hồi của bố mẹ", build, size="480x420")
+
     def show_audit():
         def build(win):
+            body = scrollable_body(win)
             try:
                 lines = audit_lines(core.audit())
             except Exception:
                 lines = ["Chưa kết nối được với dịch vụ OpenGuard Kids."]
             for line in lines[:30]:
-                ttk.Label(win, text=line, padding=(16, 3), wraplength=440,
+                ttk.Label(body, text=line, padding=(0, 3), wraplength=430,
                           justify="left").pack(anchor="w")
-        window("Nhật ký thay đổi luật của phụ huynh", build)
+        window("Nhật ký thay đổi luật của phụ huynh", build, size="500x440")
 
     def show_note(note):
         # CHỈ hiển thị — việc khóa máy khi note "locked" đã do luồng
         # Heartbeat làm ngay khi nhận note (không chờ UI). Hộp thoại ở
         # đây là cửa sổ thường, không chặn mainloop và không chặn nhịp.
         kind = note.get("kind")
-        if note.get("subject"):
-            last_block_subject["value"] = note["subject"]
+        subj = note.get("subject") or ""
+        if subj:
+            last_block_subject["value"] = subj
         titles = {"warning": "Sắp hết giờ", "blocked_app": "Ứng dụng bị chặn",
                   "blocked_domain": "Trang web bị chặn", "locked": "Máy bị khóa",
                   "agent_started": "OpenGuard Kids", "request_decided": "Phản hồi từ bố mẹ",
                   "info": "OpenGuard Kids"}
+        title = titles.get(kind, "OpenGuard Kids")
+        text = note.get("text", "")
         try:
-            icon.notify(note.get("text", ""), titles.get(kind, "OpenGuard Kids"))
+            # Win32 NOTIFYICONDATAW giới hạn szInfo <= 255 ký tự, szInfoTitle <= 63:
+            # cắt gọn trước khi gọi icon.notify để tránh ValueError làm mất toast.
+            icon.notify(_truncate_notify(text, 250), _truncate_notify(title, 60))
         except Exception:
             pass
-        if kind in ("warning", "blocked_app", "locked"):
-            show_message(titles.get(kind, "OpenGuard Kids"), note.get("text", ""),
-                         key=kind)
+        if kind in ("warning", "blocked_app", "blocked_domain", "locked", "request_decided"):
+            show_message(title, text, key=kind,
+                         report_subject=(subj if kind in ("blocked_app", "blocked_domain") else None))
 
     def poll():
         # Mainloop chỉ còn việc nhẹ: thực thi thao tác từ menu khay.
@@ -520,17 +797,28 @@ def run_tray() -> int:
         root.after(500, poll)
 
     menu = pystray.Menu(
-        pystray.MenuItem("Thời gian còn lại", lambda: actions.put(show_status), default=True),
-        pystray.MenuItem("Hôm nay em đã dùng gì", lambda: actions.put(show_today)),
-        pystray.MenuItem("Tuần này em đã dùng gì", lambda: actions.put(show_week)),
-        pystray.MenuItem("Xin thêm giờ", lambda: actions.put(ask_extra)),
-        pystray.MenuItem("Báo chặn nhầm", lambda: actions.put(report_block)),
-        pystray.MenuItem("Nhật ký thay đổi luật", lambda: actions.put(show_audit)),
+        pystray.MenuItem("Thời gian còn lại", lambda _i, _it: actions.put(show_status), default=True),
+        pystray.MenuItem("Hôm nay em đã dùng gì", lambda _i, _it: actions.put(show_today)),
+        pystray.MenuItem("Tuần này em đã dùng gì", lambda _i, _it: actions.put(show_week)),
+        pystray.MenuItem("Xin thêm giờ", lambda _i, _it: actions.put(ask_extra)),
+        pystray.MenuItem("Báo chặn nhầm", lambda _i, _it: actions.put(report_block)),
+        pystray.MenuItem("Yêu cầu của con", lambda _i, _it: actions.put(show_requests)),
+        pystray.MenuItem("Nhật ký thay đổi luật", lambda _i, _it: actions.put(show_audit)),
     )
     icon = pystray.Icon("openguard-kids", _make_icon_image(),
                         "OpenGuard Kids — Người Bạn Đồng Hành", menu)
+
+    def _setup_icon(ic):
+        for _ in range(10):
+            try:
+                ic.visible = True
+                return
+            except Exception:
+                time.sleep(0.5)
+
     try:
-        threading.Thread(target=icon.run, daemon=True, name="OGK-TrayIcon").start()
+        threading.Thread(target=icon.run, kwargs={"setup": _setup_icon},
+                         daemon=True, name="OGK-TrayIcon").start()
         if not _wait_for_icon(icon, timeout=10.0):
             raise RuntimeError("icon thread died")
     except Exception as exc:

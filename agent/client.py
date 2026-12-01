@@ -15,9 +15,14 @@ import time
 from urllib.parse import quote, urlparse
 
 import requests
+import urllib3
 import websocket
 
 __all__ = ["ServerClient", "WSListener", "redeem_pairing", "device_fingerprint"]
+
+# Khi dùng certificate pinning (cert tự ký LAN), requests dùng verify=False sau
+# khi check_cert_pin() đã xác thực SHA-256 — tắt cảnh báo lặp vô ích vào log.
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 def device_fingerprint() -> str:
@@ -34,17 +39,22 @@ def device_fingerprint() -> str:
     return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 
-def check_cert_pin(base_url: str, fingerprint: str, timeout: float = 10) -> None:
-    """Bắt tay TLS riêng để đối chiếu SHA-256 chứng chỉ (ghim chứng chỉ, F5)."""
+def fetch_cert_fingerprint(base_url: str, timeout: float = 10) -> str:
+    """Lấy SHA-256 fingerprint chứng chỉ TLS của server (dùng cho TOFU khi ghép đôi)."""
     parsed = urlparse(base_url)
     host, port = parsed.hostname, parsed.port or 443
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE  # kiểm chứng bằng fingerprint thay cho CA
+    ctx.verify_mode = ssl.CERT_NONE
     with socket.create_connection((host, port), timeout=timeout) as raw:
         with ctx.wrap_socket(raw, server_hostname=host) as tls:
             der = tls.getpeercert(binary_form=True)
-    digest = hashlib.sha256(der).hexdigest()
+    return hashlib.sha256(der).hexdigest()
+
+
+def check_cert_pin(base_url: str, fingerprint: str, timeout: float = 10) -> None:
+    """Bắt tay TLS riêng để đối chiếu SHA-256 chứng chỉ (ghim chứng chỉ, F5)."""
+    digest = fetch_cert_fingerprint(base_url, timeout=timeout)
     if digest != (fingerprint or "").lower():
         raise ssl.SSLError(
             f"certificate pinning mismatch: server presented {digest}, "
@@ -79,59 +89,82 @@ class ServerClient:
         self.on_tokens = on_tokens  # fn(access, refresh, expires_at_epoch)
         self.access_expires_at = 0.0
         self._session = requests.Session()
+        self._lock = threading.RLock()
         self._pin_checked_at = 0.0
 
     # ------------------------------------------------------------ ghim chứng chỉ
     def _check_pin(self) -> None:
         if not self.cert_fingerprint or not self.base_url.startswith("https://"):
             return
-        if time.time() - self._pin_checked_at < 300:
-            return
+        with self._lock:
+            if time.time() - self._pin_checked_at < 300:
+                return
         check_cert_pin(self.base_url, self.cert_fingerprint, self.timeout)
-        self._pin_checked_at = time.time()
+        with self._lock:
+            self._pin_checked_at = time.time()
 
     # ------------------------------------------------------------ token
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.access_token}",
                 "Content-Type": "application/json"}
 
-    def refresh(self) -> bool:
-        if not self.refresh_token:
-            return False
-        verify = not (self.cert_fingerprint and self.base_url.startswith("https://"))
-        try:
-            resp = self._session.post(
-                f"{self.base_url}/device/refresh",
-                json={"refresh_token": self.refresh_token}, timeout=self.timeout,
-                verify=verify)
-            if resp.status_code != 200:
+    def refresh(self, failed_token: str | None = None) -> bool:
+        with self._lock:
+            if not self.refresh_token:
                 return False
-            data = resp.json()
-        except (requests.RequestException, ValueError):
-            return False
-        self.access_token = data.get("access_token", "")
-        self.access_expires_at = time.time() + float(data.get("access_expires_in", 900))
-        if self.on_tokens:
+            # Nếu luồng khác vừa đổi sang access_token mới rồi thì dùng luôn,
+            # không xoay vòng thêm lần nữa làm chết token mới kia.
+            if failed_token and self.access_token and self.access_token != failed_token:
+                return True
             try:
-                self.on_tokens(self.access_token, self.refresh_token, self.access_expires_at)
-            except Exception:
-                pass
-        return bool(self.access_token)
+                self._check_pin()
+            except ssl.SSLError:
+                raise
+            except OSError:
+                return False
+            verify = not (self.cert_fingerprint and self.base_url.startswith("https://"))
+            try:
+                resp = self._session.post(
+                    f"{self.base_url}/device/refresh",
+                    json={"refresh_token": self.refresh_token}, timeout=self.timeout,
+                    verify=verify)
+                if resp.status_code != 200:
+                    return False
+                data = resp.json()
+            except (requests.RequestException, ValueError):
+                return False
+            self.access_token = data.get("access_token", "")
+            self.access_expires_at = time.time() + float(data.get("access_expires_in", 900))
+            if self.on_tokens:
+                try:
+                    self.on_tokens(self.access_token, self.refresh_token, self.access_expires_at)
+                except Exception:
+                    pass
+            return bool(self.access_token)
 
     def _request(self, method: str, path: str, payload=None, retry: bool = True):
-        self._check_pin()
-        if self.access_expires_at and time.time() > self.access_expires_at - 30:
+        if not self.base_url or (not self.access_token and not self.refresh_token):
+            return None
+        try:
+            self._check_pin()
+        except ssl.SSLError:
+            raise  # sai chứng chỉ ghim -> bắt buộc từ chối (F5)
+        except OSError:
+            return None  # server offline / mất mạng
+        if not self.access_token or (self.access_expires_at and time.time() > self.access_expires_at - 30):
             self.refresh()
+        used_token = self.access_token
         # Khi đã ghim chứng chỉ: niềm tin nằm ở fingerprint (đã kiểm ở _check_pin),
         # nên tắt xác thực CA cho phiên — nếu không, cert tự ký sẽ bị requests chặn.
         verify = not (self.cert_fingerprint and self.base_url.startswith("https://"))
         try:
-            resp = self._session.request(method, f"{self.base_url}{path}", json=payload,
-                                         headers=self._headers(), timeout=self.timeout,
-                                         verify=verify)
+            with self._lock:
+                resp = self._session.request(method, f"{self.base_url}{path}", json=payload,
+                                             headers=self._headers(), timeout=self.timeout,
+                                             verify=verify)
         except requests.RequestException:
             return None
-        if resp.status_code == 401 and retry and self.refresh():
+        if resp.status_code == 401 and retry and self.refresh(failed_token=used_token):
             return self._request(method, path, payload, retry=False)
         if not 200 <= resp.status_code < 300:
             return None
@@ -205,9 +238,10 @@ class WSListener:
 
     def __init__(self, base_url: str, token_provider, command_queue=None,
                  reconnect_delay: float = RECONNECT_DELAY, ack_handler=None,
-                 cert_fingerprint: str = ""):
+                 cert_fingerprint: str = "", token_refresher=None):
         self.base_url = str(base_url or "").rstrip("/")
         self.token_provider = token_provider
+        self.token_refresher = token_refresher
         self.command_queue = command_queue if command_queue is not None else queue_module.Queue()
         self.queue = self.command_queue
         self.reconnect_delay = float(reconnect_delay)
@@ -216,6 +250,7 @@ class WSListener:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._ws = None
+        self._last_close_code = None
 
     @property
     def is_running(self) -> bool:
@@ -241,13 +276,22 @@ class WSListener:
         except Exception:
             pass
 
+    def _on_close(self, ws, close_status_code, close_msg) -> None:
+        self._last_close_code = close_status_code
+
     def _run(self) -> None:
         while not self._stop.is_set():
+            self._last_close_code = None
             try:
                 token = self.token_provider() or ""
+                if not token or not self.base_url:
+                    self._stop.wait(self.reconnect_delay)
+                    continue
                 self._ws = websocket.WebSocketApp(
                     _ws_url(self.base_url, token),
+                    header=[f"Authorization: Bearer {token}"],
                     on_message=self._on_message,
+                    on_close=self._on_close,
                 )
                 sslopt = {}
                 if self.base_url.startswith("https://") and self.cert_fingerprint:
@@ -263,6 +307,11 @@ class WSListener:
                 pass
             finally:
                 self._ws = None
+            if self._last_close_code == 4401 and self.token_refresher is not None:
+                try:
+                    self.token_refresher()
+                except Exception:
+                    pass
             if not self._stop.is_set():
                 self._stop.wait(self.reconnect_delay)
 

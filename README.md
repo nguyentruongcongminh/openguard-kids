@@ -43,6 +43,7 @@ quota/lịch, giữ nguyên chặn nhóm không phù hợp + miễn chặn, báo
 
 | File | Nội dung |
 |---|---|
+| `HUONG_DAN_CAI_DAT_A_Z.md` | **Hướng dẫn cài đặt trọn gói từ A tới Z** (cả máy phụ huynh & máy trẻ + nghiệm thu + sự cố) |
 | `docs/KIEN-TRUC-CHI-TIET-OGK-v2.md` | Kiến trúc chi tiết, mô hình dữ liệu, giao thức |
 | `docs/BAO-CAO-THIET-KE.md` | Báo cáo thiết kế |
 | `docs/BAO-CAO-KIEM-THU-OGK-v2.md` | Báo cáo kiểm thử 3 vòng + kết quả triển khai thật |
@@ -192,25 +193,20 @@ Administrator tại thư mục dự án trên máy trẻ, ví dụ `C:\OpenGuard
    ```
 
    Gỡ khi cần: `.\scripts\uninstall_agent.ps1`.
-7. **Cho Tray tự chạy khi trẻ đăng nhập:** tạo shortcut trong thư mục Startup
-   của **tài khoản trẻ** trỏ tới `.venv\Scripts\pythonw.exe` với tham số
-   `agent\tray.py` (lệnh đầy đủ trong tài liệu chi tiết, Bước 7). Nhớ nguyên
-   tắc minh bạch: Tray không hiện được biểu tượng thì agent tự dừng.
+7. **Tray tự chạy khi trẻ đăng nhập:** đã được `install_agent.ps1` ở Bước 6
+   tự động đăng ký qua Scheduled Task `OpenGuardKidsTray` (chạy trên pin
+   laptop, tài khoản Standard không tự xóa được). Nhớ nguyên tắc minh bạch:
+   Tray không hiện được biểu tượng thì agent tự dừng.
 8. **Trỏ DNS về agent — LÀM CUỐI CÙNG**, chỉ sau khi service đã chạy thường
-   trực (DNS trỏ về 127.0.0.1 khi agent chưa cố định = máy mất mạng mỗi lần
-   agent tắt). Phải đặt **cả hai họ** — thiếu IPv6 là trình duyệt đi vòng qua
-   DNS của router và lọc web bị vô hiệu:
+   trực và đã thấy biểu tượng Tray trong phiên của trẻ:
 
    ```powershell
-   Get-NetAdapter | Where-Object Status -eq "Up" | Set-DnsClientServerAddress -ServerAddresses 127.0.0.1
-   Set-DnsClientServerAddress -InterfaceAlias "Wi-Fi" -ServerAddresses "::1"
-   Clear-DnsClientCache
+   .\scripts\set_dns.ps1
    # Khôi phục khi cần:
-   Get-NetAdapter | Where-Object Status -eq "Up" | Set-DnsClientServerAddress -ResetServerAddresses
+   .\scripts\reset_dns.ps1
    ```
 
-   (Lệnh `Set-DnsClientServerAddress` **không** có tham số `-AddressFamily` —
-   nó tự hiểu họ qua địa chỉ đưa vào.)
+   (`set_dns.ps1` tự đặt cả IPv4 `127.0.0.1` lẫn IPv6 `::1` và xóa DNS cache.)
 9. **Nghiệm thu** theo bảng 8 mục trong tài liệu chi tiết: đếm phút đúng, idle
    ≥ 5 phút dừng đếm, hết hạn mức → máy tự khóa thật, xin thêm giờ +15 đúng số,
    chặn ứng dụng, chặn `youtube.com` nhưng mở `youtubekids.com` với trẻ 6–11
@@ -229,7 +225,7 @@ app/web và nhật ký audit. Dữ liệu sự kiện lưu 90 ngày.
 ## Kiểm thử
 
 ```powershell
-.\.venv\Scripts\python -m pytest tests\ -v          # Vòng 1: unit + contract + API (32 test)
+.\.venv\Scripts\python -m pytest tests\ -v          # Vòng 1: unit + contract + API (82 test)
 .\.venv\Scripts\python scripts\e2e_round2.py        # Vòng 2: tích hợp server thật + agent thật
 .\.venv\Scripts\python scripts\acceptance_round3.py # Vòng 3: nghiệm thu theo tiêu chí đề
 ```

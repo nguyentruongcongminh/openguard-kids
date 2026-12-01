@@ -3,7 +3,7 @@ import os
 from datetime import datetime
 
 from sqlalchemy import (JSON, Boolean, Column, Date, DateTime, Float, ForeignKey,
-                        Integer, String, create_engine, event)
+                        Integer, String, create_engine, event, text)
 from sqlalchemy.orm import DeclarativeBase, relationship, sessionmaker
 
 DB_PATH = os.getenv("OGK_DB_PATH", "ogk.db")
@@ -39,7 +39,7 @@ class Parent(Base):
     email = Column(String, unique=True, index=True, nullable=False)
     password_hash = Column(String, nullable=False)          # Argon2id
     totp_secret_enc = Column(String, nullable=True)         # AES-GCM, None = chưa bật 2FA
-    role = Column(String, default="parent", nullable=False)  # parent | admin
+    role = Column(String, default="parent", nullable=False)  # parent | child-view | admin
     failed_attempts = Column(Integer, default=0, nullable=False)
     locked_until = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -92,6 +92,9 @@ class Device(Base):
     policy_key_enc = Column(String, nullable=False)  # AES-GCM(khóa HMAC của policy)
     enrolled_at = Column(DateTime, default=datetime.utcnow)
     last_seen = Column(DateTime, nullable=True)
+    last_used_today_sec = Column(Integer, nullable=True)
+    last_policy_version = Column(Integer, nullable=True)
+    last_status = Column(String, nullable=True)
     revoked = Column(Boolean, default=False)
     child = relationship("Child", back_populates="devices")
 
@@ -167,3 +170,22 @@ class DomainCategory(Base):
     domain = Column(String, unique=True, index=True, nullable=False)
     category = Column(String, nullable=False)
     note = Column(String, default="")
+
+
+def ensure_schema_migrations(target_engine=engine) -> None:
+    """Bổ sung cột mới vào SQLite đã tồn tại (không làm mất dữ liệu trong ogk.db)."""
+    migrations = {
+        "devices": [
+            ("last_used_today_sec", "INTEGER"),
+            ("last_policy_version", "INTEGER"),
+            ("last_status", "TEXT"),
+        ],
+    }
+    with target_engine.begin() as conn:
+        for table, cols in migrations.items():
+            existing = {row[1] for row in conn.execute(text(f"PRAGMA table_info({table})"))}
+            if not existing:
+                continue
+            for col_name, col_type in cols:
+                if col_name not in existing:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}"))

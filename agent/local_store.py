@@ -160,11 +160,14 @@ class LocalStore:
 
     # ---------------------------------------------------------- wipe
     def wipe(self) -> None:
-        """Lệnh wipe_cache: xóa dữ liệu sử dụng cục bộ (giữ cấu hình + kv hệ thống tối thiểu)."""
+        """Lệnh wipe_cache: xóa toàn bộ dữ liệu sử dụng & bộ đệm riêng tư cục bộ
+        của trẻ (giữ cấu hình ghép đôi + policy_cache để luật bảo vệ không bị
+        tắt đột ngột trong lúc chờ đồng bộ)."""
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM events")
-            self._conn.execute("DELETE FROM policy_cache")
             self._conn.execute(
                 "DELETE FROM kv_state WHERE key LIKE 'used_seconds_%'"
                 " OR key LIKE 'app_used_%' OR key LIKE 'cat_used_%'"
-                " OR key LIKE 'extra_seconds_%' OR key LIKE 'warned_%'")
+                " OR key LIKE 'extra_seconds_%' OR key LIKE 'warned_%'"
+                " OR key IN ('requests_cache', 'pending_requests',"
+                " 'audit_cache', 'pending_alerts', 'acked_cmd_ids')")

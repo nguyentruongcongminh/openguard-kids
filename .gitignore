@@ -1,21 +1,34 @@
 # Môi trường & cache
 .venv/
+venv/
 __pycache__/
 .pytest_cache/
 *.py[cod]
 
-# Bí mật & dữ liệu chạy thật — KHÔNG bao giờ đưa lên repo
+# Bí mật, chứng chỉ, fingerprint & dữ liệu chạy thật — KHÔNG bao giờ đưa lên repo
 certs/
+*.pem
+*.key
+*.crt
+*.pfx
+fingerprint.txt
+khoa.txt
+.env
+.env.*
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
 config.json
+tray.json
 chay-server.ps1
 *.local.ps1
 
-# File nhị phân bên thứ ba (WinSW) — lấy theo Giai đoạn 0.5 trong README
+# File nhị phân bên thứ ba (WinSW) & cấu hình sinh theo đường dẫn máy
 tools/ogk-service-host.exe
 tools/ogk-service-host.xml
 
-# Nhật ký
+# Nhật ký & gói nén tạm
 *.log
+*.zip

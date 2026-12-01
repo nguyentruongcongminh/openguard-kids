@@ -1,31 +1,42 @@
-# OpenGuard Kids - cai dat Agent tren may tre (Windows 10/11 x64).
+# OpenGuard Kids - cai dat Agent tren may tre (Windows 10/11 x64, bao gom
+# Windows 10 Home Single Language).
 # Chay PowerShell voi quyen Administrator tren MAY CUA TRE.
 # Viec script nay lam (cong khai, dung muc F5 cua de):
 #   1. Tao thu muc C:\ProgramData\OpenGuardKids va dat ACL chi SYSTEM +
 #      Administrators (chua config.json co bi mat thiet bi va CSDL). Rieng
 #      thu muc con tray\ (chi chua tray.json: cong IPC + token IPC + ten tre)
 #      cap Users quyen doc de Tray chay bang tai khoan tre ket noi duoc IPC.
+#      Neu ma nguon dat ngoai C:\Users\, siet ACL chi Admin/SYSTEM duoc sua
+#      va Users chi doc/chay (chong tre sua ma nguon service).
 #   2. Cai Windows Service OpenGuardKidsAgent bang WinSW (tools\
 #      ogk-service-host.exe): service chay agent o che do console bang
 #      Python cua .venv, tu khoi dong cung Windows, tu chay lai khi loi.
-#      Nhat ky cua service nam trong C:\ProgramData\OpenGuardKids
-#      (ogk-service-host.*.log + service.log).
-#   3. In huong dan tro DNS ve 127.0.0.1 de bat loc web (lam tay hoac GPO).
+#   3. Dang ky Scheduled Task OpenGuardKidsTray tu dong chay Tray UI bang
+#      dung tai khoan Standard cua tre moi khi tre dang nhap (chay duoc ca
+#      khi laptop dung pin, tai khoan Standard khong tu xoa duoc).
+#   4. Tuy chon -EnableDns: tro DNS IPv4 (127.0.0.1) + IPv6 (::1) cho cac
+#      card mang dang Up. Neu khong truyen -EnableDns, chay rieng
+#      .\scripts\set_dns.ps1 sau khi kiem tra Tray chay on.
 # Script KHONG an tien trinh/dich vu va KHONG cai co che chong go kieu ma doc:
 # phu huynh go bang uninstall_agent.ps1 voi quyen Administrator.
-# LICH SU: ban dau service dung pythonservice.exe cua pywin32. Tren may tre
-# (17/11/2026) tien trinh chu pywin32 khong khoi tao duoc lop quan ly dich
-# vu ("unable to locate the service manager") du da chay pywin32_postinstall
-# - service dung ngay, ma thoat 0, khong de lai dau vet. Ban nay chuyen sang
-# WinSW (ban WinSW.NET461 v2.12.0, SHA-256 ghi trong bao cao kiem thu) boc
-# chinh agent console da chay on dinh; nghia vu service giu nguyen.
-# LUU Y FILE NAY CHI DUOC CHUA KY TU ASCII: Windows PowerShell 5.1 doc file
-# .ps1 khong co BOM theo bang ma ANSI, dau tieng Viet/dau gach dai (em dash)
-# se bien thanh dau ngoac kep la va lam vo cu phap. Khong them dau vao file nay.
+# LUU Y FILE NAY CHI DUOC CHUA KY TU ASCII (Windows PowerShell 5.1 doc file
+# .ps1 khong BOM theo ANSI; them dau tieng Viet se vo cu phap).
 
-param([string]$ChildUser = "")
+param(
+    [string]$ChildUser = "",
+    [switch]$EnableDns
+)
 
 $ErrorActionPreference = "Stop"
+
+# --- 0. Kiem tra quyen Administrator
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    throw "Hay mo PowerShell bang quyen Administrator (Run as administrator) roi chay lai."
+}
+
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path | Split-Path -Parent
 $dir = "$env:ProgramData\OpenGuardKids"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
@@ -39,18 +50,45 @@ New-Item -ItemType Directory -Force -Path $trayDir | Out-Null
 icacls $trayDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)R" | Out-Null
 Write-Host "ACL da ap: $dir chi SYSTEM/Administrators; $trayDir Users duoc doc."
 
+# Canh bao neu ma nguon nam trong C:\Users\ (tai khoan tre thuong khong vao duoc thu muc cua admin)
+$usersPrefix = Join-Path $env:SystemDrive "Users\"
+if ($root.StartsWith($usersPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    Write-Warning "Ma nguon dang dat trong '$root' (thuoc C:\Users\). Tai khoan Standard cua tre co the KHONG truy cap duoc de chay Tray. Nen chuyen du an ra C:\OpenGuardKids-v2."
+} else {
+    # Siet ACL thu muc du an: SYSTEM/Admins toan quyen, Users chi doc + chay (RX)
+    icacls $root /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /remove:g "*S-1-5-11" | Out-Null
+    Write-Host "ACL thu muc du an: $root chi SYSTEM/Admins sua, Users chi doc/chay."
+}
+
 # --- 1b. Tai khoan Windows cua tre (cho watchdog WTS - F5.8):
-# Service chi coi la "co phien" khi DUNG tai khoan nay dang dang nhap
-# (trang thai WTS), nen: luc cai bang tai khoan admin agent khong tu
-# dung oan; tre tat explorer.exe cung khong lach duoc watchdog.
-# Cach dung: install_agent.ps1 -ChildUser <ten tai khoan cua tre>
+# Tu boc tien to TENMAY\ neu phu huynh dan ket qua cua lenh whoami.
+if ($ChildUser -like "*\*") {
+    $ChildUser = $ChildUser.Split("\")[-1]
+}
+$ChildUser = $ChildUser.Trim()
+
+function Get-EnabledLocalUserNames {
+    try {
+        return (Get-LocalUser | Where-Object { $_.Enabled } | ForEach-Object { $_.Name }) -join ", "
+    } catch {
+        return ""
+    }
+}
+
 if ($ChildUser -ne "") {
     $lu = Get-LocalUser -Name $ChildUser -ErrorAction SilentlyContinue
-    if ($null -eq $lu) { throw "Khong thay tai khoan Windows '$ChildUser' tren may nay." }
-    $adminGroup = Get-LocalGroup -SID "S-1-5-32-544"
-    $members = Get-LocalGroupMember -Group $adminGroup -ErrorAction SilentlyContinue
-    if ($members | Where-Object { $_.Name -like "*\$ChildUser" }) {
-        Write-Warning "Tai khoan '$ChildUser' la Administrator - nen dung tai khoan Standard cho tre."
+    if ($null -eq $lu) {
+        $avail = Get-EnabledLocalUserNames
+        throw "Khong thay tai khoan Windows '$ChildUser' tren may nay. Cac tai khoan cuc bo dang bat: $avail"
+    }
+    try {
+        $adminGroup = Get-LocalGroup -SID "S-1-5-32-544"
+        $members = Get-LocalGroupMember -Group $adminGroup -ErrorAction Stop
+        if ($members | Where-Object { $_.Name -like "*\$ChildUser" }) {
+            Write-Warning "Tai khoan '$ChildUser' la Administrator - nen dung tai khoan Standard cho tre."
+        }
+    } catch {
+        # PowerShell 5.1 co the loi Get-LocalGroupMember khi may gan Microsoft Account; bo qua canh bao.
     }
     $cfgPath = Join-Path $dir "config.json"
     if (Test-Path $cfgPath) {
@@ -60,19 +98,18 @@ if ($ChildUser -ne "") {
         [System.IO.File]::WriteAllText($cfgPath, $jsonOut, (New-Object System.Text.UTF8Encoding $false))
         Write-Host "Da ghi child_windows_user = $ChildUser vao config.json."
     } else {
-        throw "Chua co config.json (chua enroll) - hay chay enroll o Buoc 4 truoc, roi chay lai script nay voi -ChildUser."
+        throw "Chua co config.json (chua enroll) - hay chay enroll.py truoc, roi chay lai script nay voi -ChildUser."
     }
 } else {
-    throw "Thieu tham so -ChildUser. Hay chay lai: install_agent.ps1 -ChildUser <ten tai khoan Windows cua tre> (xem ten bang lenh Get-LocalUser, hoac chay whoami trong phien dang nhap cua tre; voi tai khoan Microsoft, ten tai khoan cuc bo khac ten hien thi). Thieu khoa nay, watchdog khong phan biet duoc phien cua tre voi phien admin va agent co the tu dung oan ngay sau khi cai."
+    $avail = Get-EnabledLocalUserNames
+    throw "Thieu tham so -ChildUser. Hay chay lai: .\scripts\install_agent.ps1 -ChildUser <ten tai khoan cua tre>. Cac tai khoan cuc bo dang bat tren may nay: $avail"
 }
 
 # --- 2. Cai service bang WinSW
-# Yeu cau: da chay enroll.py thanh cong truoc (co config.json trong
-# ProgramData) va da cai requirements:  pip install -r agent\requirements.txt
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path | Split-Path -Parent
-# Python chay agent: uu tien Python cua .venv (noi da cai du thu vien).
 $venvPython = Join-Path $root ".venv\Scripts\python.exe"
-if (Test-Path $venvPython) { $py = $venvPython } else { $py = "python" }
+$venvPythonw = Join-Path $root ".venv\Scripts\pythonw.exe"
+if (Test-Path $venvPython) { $py = $venvPython } else { $py = (Get-Command python).Source }
+if (Test-Path $venvPythonw) { $pyw = $venvPythonw } else { $pyw = $py }
 Write-Host "Dung Python: $py"
 $hostExe = Join-Path $root "tools\ogk-service-host.exe"
 if (-not (Test-Path $hostExe)) {
@@ -131,13 +168,43 @@ Start-Sleep -Seconds 2
 $svc = Get-Service OpenGuardKidsAgent
 Write-Host "Trang thai service: $($svc.Status)"
 
-# --- 3. DNS: tro ve 127.0.0.1 de loc web (hien huong dan, khong tu sua)
+# --- 3. Tu dong khoi dong Tray UI khi tre dang nhap (Scheduled Task)
+# Dung Scheduled Task thay cho shortcut Startup vi: (a) phu huynh cai 1 lan tu
+# tai khoan Admin khong can doi tai khoan; (b) tai khoan Standard cua tre khong
+# tu xoa duoc; (c) bat AllowStartIfOnBatteries + DontStopIfGoingOnBatteries cho laptop.
+$taskName = "OpenGuardKidsTray"
+$trayScript = Join-Path $root "agent\tray.py"
+try {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    $action = New-ScheduledTaskAction -Execute $pyw -Argument "`"$trayScript`"" -WorkingDirectory $root
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $ChildUser
+    $principal = New-ScheduledTaskPrincipal -UserId $ChildUser -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+        -MultipleInstances IgnoreNew `
+        -StartWhenAvailable
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
+        -Principal $principal -Settings $settings `
+        -Description "OpenGuard Kids Tray UI: hien thi thoi gian con lai va ly do chan cong khai cho tre." | Out-Null
+    Write-Host "Da dang ky tu chay Tray (Scheduled Task '$taskName') khi '$ChildUser' dang nhap."
+} catch {
+    Write-Warning "Khong tao duoc Scheduled Task '$taskName': $($_.Exception.Message). Phu huynh co the tao shortcut Startup thu cong theo huong dan Buoc 7."
+}
+
+# --- 4. DNS: tro ve 127.0.0.1 va ::1 de bat loc web
+if ($EnableDns) {
+    $setDns = Join-Path $root "scripts\set_dns.ps1"
+    if (Test-Path $setDns) {
+        & $setDns
+    }
+} else {
+    Write-Host ""
+    Write-Host "DE BAT LOC WEB (sau khi dang nhap thu tai khoan tre va thay bieu tuong khay):"
+    Write-Host "  .\scripts\set_dns.ps1"
+    Write-Host "KHOI PHUC DNS KHI CAN:"
+    Write-Host "  .\scripts\reset_dns.ps1"
+}
 Write-Host ""
-Write-Host "DE BAT LOC WEB: tro DNS cua card mang ve 127.0.0.1"
-Write-Host "  Settings > Network > adapter > DNS: Manual, Preferred DNS = 127.0.0.1"
-Write-Host "  hoac PowerShell (admin):"
-Write-Host '  Get-NetAdapter | Where Status -eq "Up" | Set-DnsClientServerAddress -ServerAddresses 127.0.0.1'
-Write-Host ""
-Write-Host "Tray UI: them agent\tray.py vao Startup cua tai khoan tre de bieu tuong"
-Write-Host "luon hien tren khay he thong khi dang nhap."
 Write-Host "Luu y: tai khoan cua tre PHAI la Standard User (khong thuoc Administrators)."

@@ -50,7 +50,7 @@ except ImportError:
 import sys as _sys
 from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))
-from shared.contract import SYSTEM_PROCESSES  # noqa: E402
+from shared.contract import is_background_domain, is_system_process  # noqa: E402
 
 
 class NotificationHub:
@@ -162,6 +162,10 @@ def build_runtime(on_fatal=None):
         minutes = params.get("minutes")
         subject = params.get("subject")
         reason = params.get("reason", "")
+        # Ghi nhận sự kiện unlock_request đúng lược đồ F3.
+        ev_subject = (str(subject or "") if type_ == "false_block"
+                      else f"+{int(minutes or 0)}m")
+        controller._emit("unlock_request", ev_subject)
         resp = None
         try:
             resp = client.send_request(type_, minutes, subject, reason)
@@ -202,9 +206,13 @@ def build_runtime(on_fatal=None):
         if not ok:
             # F5 chống lạm dụng: không hiển thị được biểu tượng -> agent tự dừng.
             state["fatal"] = True
-            _alert_durable(client, store, "tray_icon_failed", {})
-            if on_fatal is not None:
-                threading.Thread(target=on_fatal, daemon=True).start()
+
+            def _fail_out():
+                _alert_durable(client, store, "tray_icon_failed", {})
+                if on_fatal is not None:
+                    on_fatal()
+
+            threading.Thread(target=_fail_out, daemon=True).start()
         return {"acknowledged": True}
 
     def ipc_session_pulse(params):
@@ -245,7 +253,8 @@ def build_runtime(on_fatal=None):
     listener = WSListener(cfg.get("server_url", ""),
                           token_provider=lambda: client.access_token,
                           command_queue=command_queue,
-                          cert_fingerprint=cfg.get("cert_fingerprint", ""))
+                          cert_fingerprint=cfg.get("cert_fingerprint", ""),
+                          token_refresher=client.refresh)
 
     hub.push({"kind": "agent_started",
               "text": "OpenGuard Kids đang chạy — đồng hành cùng con hôm nay."})
@@ -403,10 +412,9 @@ def _aggregate_day_events(store, day) -> tuple:
     by_domain: dict[str, int] = {}
     blocks = {"blocked_app": 0, "blocked_domain": 0}
     for e in events:
-        if e["type"] == "app_stop" \
-                and (e["subject"] or "").lower() not in SYSTEM_PROCESSES:
+        if e["type"] == "app_stop" and not is_system_process(e["subject"]):
             by_app[e["subject"]] = by_app.get(e["subject"], 0.0) + (e["duration_sec"] or 0)
-        elif e["type"] == "domain_query":
+        elif e["type"] == "domain_query" and not is_background_domain(e["subject"]):
             by_domain[e["subject"]] = by_domain.get(e["subject"], 0) + 1
         elif e["type"] in blocks:
             blocks[e["type"]] += 1
@@ -461,28 +469,22 @@ def _start_components(runtime):
                         bool(cfg.get("access_token")), cfg.get("child_name", ""))
     except Exception:
         pass
+    # Khởi động DNS proxy trước và đẩy các alert/sync mạng sang luồng nền để
+    # không bao giờ làm chậm hoặc timeout khởi động Windows Service khi server
+    # đang tắt / mất mạng.
+    for key, alert_kind in (("dns", "dns_bind_failed"), ("dns6", "dns6_bind_failed")):
+        comp = runtime.get(key)
+        if comp is not None:
+            try:
+                comp.start()
+            except Exception as exc:
+                _service_log(f"{alert_kind}: {exc}")
+                threading.Thread(
+                    target=_alert_durable,
+                    args=(runtime["client"], runtime["store"], alert_kind, {"error": str(exc)}),
+                    daemon=True).start()
     runtime["controller"].start()
     runtime["listener"].start()
-    if runtime.get("dns") is not None:
-        try:
-            runtime["dns"].start()
-        except Exception as exc:
-            try:
-                runtime["client"].send_alert("dns_bind_failed", {"error": str(exc)})
-            except Exception:
-                pass
-    if runtime.get("dns6") is not None:
-        try:
-            runtime["dns6"].start()
-        except Exception as exc:
-            try:
-                runtime["client"].send_alert("dns6_bind_failed", {"error": str(exc)})
-            except Exception:
-                pass
-    try:
-        runtime["controller"].sync_now()
-    except Exception:
-        pass
 
 
 def _stop_components(runtime):

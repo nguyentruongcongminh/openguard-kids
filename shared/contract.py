@@ -55,7 +55,7 @@ _GOV_APEX = {"gov.vn", "edu.vn"}
 # https://tongdai111.vn của Tổng đài 111 (Bộ Y tế); Cổng thông tin điện tử
 # tỉnh Nghệ An (thanlinh.nghean.gov.vn) cũng ghi "Website Tổng đài 111:
 # Tongdai111.vn".
-NEVER_BLOCK_DOMAINS = ("tongdai111.vn",)
+NEVER_BLOCK_DOMAINS = ("tongdai111.vn", "chinhphu.vn", "baochinhphu.vn")
 
 # Điểm cuối DNS-over-HTTPS (DoH) đã biết: trình duyệt bật DoH là đi vòng qua
 # DNS proxy, thoát khỏi toàn bộ lọc web — chặn theo mặc định (F2.3); phụ
@@ -237,29 +237,161 @@ def validate_event(ev: object) -> dict:
 SYSTEM_PROCESSES = frozenset({
     "system", "registry", "csrss.exe", "winlogon.exe", "wininit.exe",
     "services.exe", "lsass.exe", "explorer.exe", "python.exe", "pythonw.exe",
-    "ogk_tray.exe", "svchost.exe", "smss.exe", "fontdrvhost.exe", "dwm.exe",
-    "ctfmon.exe", "searchhost.exe", "shellexperiencehost.exe",
-    "startmenuexperiencehost.exe", "textinputhost.exe", "runtimebroker.exe",
-    "smartscreen.exe", "msmpeng.exe", "searchindexer.exe", "conhost.exe",
-    "taskhostw.exe", "dllhost.exe", "spoolsv.exe",
-    # Bo sung 17/11/2026 tu may tre that (Dell): cac dich vu nen bi ghi vao
-    # bao cao "ung dung da dung 43 phut" - chay tu luc mo may, khong phai
-    # tre dung. Lop chinh la loc theo tai khoan SYSTEM trong controller;
-    # danh sach ten nay la lop du phong.
-    "wudfhost.exe", "lsaiso.exe", "ekrn.exe", "intelcphdcpsvc.exe",
-    "presentationfontcache.exe", "intelcphecisvc.exe",
-    "nvdisplay.container.exe", "wavessvc64.exe", "memcompression",
-    # Dot 2 (10:24 cung ngay): nhom dich vu nen tiep theo noi len bao cao
-    # sau khi dot 1 bi loc khoi luc doc - van la du lieu cu ghi truoc ban sua.
-    "wscript.exe", "igfxcuiservice.exe", "wmiprvse.exe",
-    "rtkaudioservice64.exe", "mpdefendercoreservice.exe", "ensserver.exe",
-    "esif_uf.exe", "evteng.exe", "jhi_service.exe", "sqlwriter.exe",
-    # Dot 3 (10:40 cung ngay): tien ich vo/nen chay trong PHIÊN cua tre
-    # (khong thuoc tai khoan SYSTEM nen lop loc tai khoan khong bat duoc):
-    # WebView2 cua Edge, moi gioi OOBE, Search, Realtek GUI, Intel Graphics,
-    # ESET GUI proxy, shell infrastructure host. msedge.exe (trinh duyet
-    # that) GIU LAI trong bao cao vi do la ung dung tre dung that.
-    "msedgewebview2.exe", "useroobebroker.exe", "searchapp.exe",
-    "ravbg64.exe", "rtkngui64.exe", "dptf_helper.exe", "sihost.exe",
-    "eguiproxy.exe", "igfxem.exe",
+    "ogk_tray.exe", "ogk-service-host.exe", "svchost.exe", "smss.exe",
+    "fontdrvhost.exe", "dwm.exe", "ctfmon.exe", "searchhost.exe",
+    "shellexperiencehost.exe", "startmenuexperiencehost.exe",
+    "textinputhost.exe", "runtimebroker.exe", "smartscreen.exe",
+    "msmpeng.exe", "searchindexer.exe", "conhost.exe", "taskhostw.exe",
+    "dllhost.exe", "spoolsv.exe",
+    # Dịch vụ nền Windows / driver / antivirus (Dell & Windows 10/11 thực tế)
+    "wudfhost.exe", "lsaiso.exe", "ekrn.exe", "egui.exe", "eguiproxy.exe",
+    "ecmd.exe", "intelcphdcpsvc.exe", "presentationfontcache.exe",
+    "intelcphecisvc.exe", "nvdisplay.container.exe", "nvcontainer.exe",
+    "nvtelemetrycontainer.exe", "nvsphelper64.exe", "wavessvc64.exe",
+    "wavessyssvc64.exe", "memcompression", "wscript.exe", "cscript.exe",
+    "igfxcuiservice.exe", "igfxem.exe", "igfxtray.exe", "igfxpers.exe",
+    "igfxhk.exe", "igfxext.exe", "gfxdownloadwrapper.exe", "wmiprvse.exe",
+    "rtkaudioservice64.exe", "rtkauduservice64.exe", "ravbg64.exe",
+    "rtkngui64.exe", "mpdefendercoreservice.exe", "nissrv.exe",
+    "defendersessionhelper.exe", "ensserver.exe", "esif_uf.exe",
+    "evteng.exe", "jhi_service.exe", "sqlwriter.exe", "msedgewebview2.exe",
+    "useroobebroker.exe", "searchapp.exe", "searchprotocolhost.exe",
+    "searchfilterhost.exe", "dptf_helper.exe", "sihost.exe",
+    # Tiến trình hệ thống / cập nhật / dọn dẹp / host chạy ngầm Windows 10 Home
+    "backgroundtaskhost.exe", "backgroundtransferhost.exe", "dismhost.exe",
+    "cleanmgr.exe", "userinit.exe", "updater.exe", "googleupdate.exe",
+    "googlecrashhandler.exe", "googlecrashhandler64.exe",
+    "microsoftedgeupdate.exe", "onedrivestandaloneupdater.exe",
+    "software_reporter_tool.exe", "crashpad_handler.exe",
+    "elevation_service.exe", "tiworker.exe", "trustedinstaller.exe",
+    "mousocoreworker.exe", "musnotifyicon.exe", "musnotification.exe",
+    "musnotificationux.exe", "usoclient.exe", "wuauclt.exe",
+    "compattelrunner.exe", "devicecensus.exe", "waasmedicagent.exe",
+    "sedlauncher.exe", "sihclient.exe", "wermgr.exe", "werfault.exe",
+    "consent.exe", "audiodg.exe", "applicationframehost.exe", "lockapp.exe",
+    "logonui.exe", "dashost.exe", "unsecapp.exe", "comppkgsrv.exe",
+    "systemsettingsbroker.exe", "settingssynchost.exe",
+    "cloudexperiencehost.exe", "chxsmartscreen.exe", "pickerhost.exe",
+    "browser_broker.exe", "phoneexperiencehost.exe", "widgets.exe",
+    "widgetservice.exe", "securityhealthservice.exe",
+    "securityhealthsystray.exe", "securityhealthhost.exe", "sppsvc.exe",
+    "msiexec.exe", "rundll32.exe", "regsvr32.exe", "ngen.exe", "ngentask.exe",
+    "mscorsvw.exe", "vssvc.exe", "quickset.exe",
+    "samsungportablessdmon_1.0.exe",
 })
+
+_SYSTEM_PROC_PREFIXES = (
+    "igfx", "intelcp", "gfxdownload", "googleupdate", "microsoftedgeupdate",
+    "backgroundtask", "backgroundtransfer", "dismhost", "nvdisplay",
+    "nvtelemetry", "rtkaudio", "ravbg", "rtkngui", "esif_", "mousocore",
+    "musnotif", "securityhealth", "defendersession", "wuauclt", "usoclient",
+    "tiworker", "compattel", "devicecensus", "waasmedic", "supportassist",
+    "ddvdatacollector", "ddvrules", "ddvcollector", "waves", "egui", "ekrn",
+    "ogk-service-host", "samsungportablessdmon",
+)
+
+_SYSTEM_PROC_SUFFIXES = (
+    "taskhost.exe", "dismhost.exe", "broker.exe", "updater.exe", "update.exe",
+    "crashhandler.exe", "crashhandler64.exe", "telemetry.exe",
+    "notifyicon.exe", "notificationux.exe", "datacollector.exe",
+    "coreworker.exe", "sessionhelper.exe", "downloadwrapper.exe",
+    "pkgsrv.exe", "syssvc64.exe", "audioservice64.exe", "webview2.exe",
+)
+
+_SYSTEM_EXE_DIRS = (
+    "\\windows\\systemapps\\",
+    "\\windows\\winsxs\\",
+    "\\windows\\servicing\\",
+    "\\windows\\immersivecontrolpanel\\",
+    "\\windows\\systemresources\\",
+    "\\windows\\system32\\driverstore\\",
+    "\\programdata\\microsoft\\windows defender\\",
+    "\\google\\update\\",
+    "\\microsoft\\edgeupdate\\",
+    "\\microsoft\\edgewebview\\",
+)
+
+
+def is_system_process(name: object, exe: object = "") -> bool:
+    """Tiến trình hệ thống / cập nhật / tiện ích nền không nên đưa vào báo cáo
+    "ứng dụng con đã dùng". Không ảnh hưởng tới luật chặn app tường minh."""
+    lname = str(name or "").strip().lower()
+    if not lname:
+        return True
+    if lname in SYSTEM_PROCESSES:
+        return True
+    if any(lname.startswith(p) for p in _SYSTEM_PROC_PREFIXES):
+        return True
+    if any(lname.endswith(s) for s in _SYSTEM_PROC_SUFFIXES):
+        return True
+    lexe = str(exe or "").strip().lower().replace("/", "\\")
+    if lexe and any(d in lexe for d in _SYSTEM_EXE_DIRS):
+        return True
+    return False
+
+
+# Tên miền hạ tầng / cập nhật hệ điều hành / telemetry / CDN chạy ngầm —
+# trẻ KHÔNG chủ động mở các trang này nên loại khỏi thống kê domain_query
+# (KHÔNG ảnh hưởng tới luật chặn web hay SafeSearch).
+BACKGROUND_DOMAINS = frozenset({
+    # Windows / Microsoft OS nền, cập nhật, kiểm tra kết nối, Edge/Widgets
+    "microsoft.com", "windows.com", "windowsupdate.com", "msftncsi.com",
+    "msftconnecttest.com", "msedge.net", "msn.com", "live.com",
+    "microsoftonline.com", "windows.net", "azureedge.net",
+    "trafficmanager.net", "msecnd.net", "sfx.ms", "s-microsoft.com",
+    "virtualearth.net", "bingapis.com", "skypeassets.com", "msocsp.com",
+    "office.net", "office365.com", "bing.net",
+    # Google / Chrome / CDN / chứng chỉ số / đo lường nền (giữ google.com, youtube.com)
+    "googleapis.com", "gstatic.com", "gvt1.com", "gvt2.com", "ggpht.com",
+    "googleusercontent.com", "googlesyndication.com", "googletagmanager.com",
+    "google-analytics.com", "doubleclick.net", "googleadservices.com",
+    "pki.goog", "1e100.net", "ytimg.com", "googlevideo.com",
+    "lencr.org", "digicert.com", "sectigo.com", "globalsign.com",
+    "comodoca.com", "verisign.com", "entrust.net", "amazontrust.com",
+    "usertrust.com", "akamai.net", "akamaiedge.net", "akamaized.net",
+    "akamaihd.net", "edgekey.net", "edgesuite.net", "cloudfront.net",
+    "fastly.net", "fastlylb.net", "fbcdn.net", "fbsbx.com",
+    "cdninstagram.com", "twimg.com", "tiktokcdn.com", "ttwstatic.com",
+    "scorecardresearch.com", "demdex.net", "doubleverify.com", "adnxs.com",
+    "criteo.com", "taboola.com", "outbrain.com", "sentry.io",
+    "datadoghq.com", "newrelic.com", "crashlytics.com", "app-measurement.com",
+    # Driver phần cứng & antivirus gọi nền
+    "intel.com", "eset.com", "nvidia.com", "amd.com", "realtek.com",
+    "dell.com", "hp.com", "lenovo.com", "asus.com", "acer.com",
+    "logitech.com",
+})
+
+_BACKGROUND_HOST_PREFIXES = (
+    "update.", "updates.", "updater.", "ocsp.", "crl.", "ctldl.",
+    "telemetry.", "events.data.", "v10.events.", "v20.events.",
+    "settings-win.", "safebrowsing.", "clients1.", "clients2.", "clients3.",
+    "clients4.", "clients5.", "clients6.", "clientservices.",
+    "optimizationguide-pa.", "content-autofill.", "connectivitycheck.",
+    "msftconnecttest.", "msftncsi.", "dns.msftncsi.", "time.windows.",
+    "time.nist.", "ntp.", "wpad.", "isatap.", "autodiscover.",
+    "detectportal.", "firefox.settings.", "push.services.", "arc.msn.",
+    "edge.microsoft.", "smartscreen.", "wdcp.", "fe2.", "fe3.",
+    "sls.update.", "au.download.", "download.windowsupdate.",
+    "dl.google.", "edgedl.", "accounts.google.", "client.",
+)
+
+_LOCAL_DOMAIN_SUFFIXES = (
+    ".in-addr.arpa", ".ip6.arpa", ".local", ".lan", ".home",
+    ".internal", ".localdomain",
+)
+
+
+def is_background_domain(domain: object) -> bool:
+    """Tên miền chạy ngầm của hệ điều hành / cập nhật / telemetry / CDN.
+    Dùng để lọc nhiễu ở thống kê domain_query (cả lúc ghi lẫn lúc đọc báo cáo);
+    KHÔNG ảnh hưởng tới quyết định chặn web hay SafeSearch."""
+    raw = normalize_domain(domain)
+    if not raw:
+        return True
+    if raw in ("in-addr.arpa", "ip6.arpa", "localhost") or any(
+            raw.endswith(s) for s in _LOCAL_DOMAIN_SUFFIXES):
+        return True
+    if any(raw.startswith(p) for p in _BACKGROUND_HOST_PREFIXES):
+        return True
+    subj = subject_domain(raw)
+    return subj in BACKGROUND_DOMAINS
