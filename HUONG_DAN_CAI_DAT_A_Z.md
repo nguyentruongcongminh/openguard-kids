@@ -60,7 +60,7 @@ py -m venv .venv
 Khóa chủ dùng để mã hóa khóa ký chính sách của từng thiết bị đã ghép đôi trong cơ sở dữ liệu. **Nếu đổi khóa chủ sau khi đã ghép đôi máy trẻ, các máy đó sẽ không xác thực được chính sách và bắt buộc phải ghép đôi lại.**
 
 ```powershell
-.\.venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(48))"
+.\.venv\Scripts\python -c "import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"
 ```
 
 Sao chép chuỗi in ra và lưu vào nơi an toàn (trình quản lý mật khẩu). **Tuyệt đối không đưa khóa này lên GitHub hoặc chia sẻ ra ngoài.**

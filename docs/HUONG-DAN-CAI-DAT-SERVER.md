@@ -37,7 +37,7 @@ sách — phải ghép đôi lại.** Tạo một khóa ngẫu nhiên dài và l
 (trình quản lý mật khẩu):
 
 ```powershell
-.\.venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(48))"
+.\.venv\Scripts\python -c "import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"
 ```
 
 ## 5. Tạo chứng chỉ TLS cho địa chỉ LAN
