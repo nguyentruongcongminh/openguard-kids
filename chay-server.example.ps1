@@ -9,7 +9,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$env:OGK_MASTER_KEY = "<DAN_KHOA_CHU_48_BYTES_CUA_BAN_VAO_DAY>"
+$env:OGK_MASTER_KEY = "<DAN_KHOA_CHU_32_BYTES_BASE64_CUA_BAN_VAO_DAY>"
 $env:OGK_TLS_CERT = Join-Path $PSScriptRoot "certs\server-cert.pem"
 
 if ($env:OGK_MASTER_KEY -like "<*") {

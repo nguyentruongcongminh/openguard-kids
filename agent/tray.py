@@ -32,10 +32,11 @@ except ImportError:
 # Khong import duoc thi bo qua pulse - service tu lui ve cach do cuc bo.
 try:
     try:
-        from agent.timekeeper import idle_seconds, is_locked
+        from agent.timekeeper import foreground_pid, idle_seconds, is_locked
     except ImportError:
-        from timekeeper import idle_seconds, is_locked
+        from timekeeper import foreground_pid, idle_seconds, is_locked
 except Exception:
+    foreground_pid = None
     idle_seconds = None
     is_locked = None
 
@@ -143,42 +144,96 @@ def week_lines(week: dict) -> list[str]:
 
 def _change_summary(old, new) -> str:
     """Tóm tắt thay đổi cũ -> mới dễ đọc cho nhật ký của trẻ (NT5):
-    đào sâu vào time/web/apps và rút gọn ma trận lịch 7x48 thay vì in 336 số 0/1."""
-    if not (isinstance(old, dict) and isinstance(new, dict)):
-        return ""
-    parts = []
-    for k in sorted(set(old) | set(new)):
-        if k in ("updated_by", "issued_at", "signature", "version"):
-            continue
-        ov, nv = old.get(k), new.get(k)
-        if ov == nv:
-            continue
-        if k == "time" and isinstance(ov, dict) and isinstance(nv, dict):
-            for tk in sorted(set(ov) | set(nv)):
-                if ov.get(tk) == nv.get(tk):
-                    continue
-                if tk == "schedule":
-                    parts.append("lịch tuần 7×48 đã thay đổi")
-                else:
-                    parts.append(f"{tk}: {ov.get(tk)} → {nv.get(tk)}")
-        elif k == "web" and isinstance(ov, dict) and isinstance(nv, dict):
-            for wk in sorted(set(ov) | set(nv)):
-                if wk == "blocked_domains" or ov.get(wk) == nv.get(wk):
-                    continue
-                if wk == "rules":
-                    parts.append(f"luật web: {len(ov.get(wk) or [])} → {len(nv.get(wk) or [])} mục")
-                else:
-                    parts.append(f"web.{wk}: {ov.get(wk)} → {nv.get(wk)}")
-        elif k == "apps" and isinstance(ov, list) and isinstance(nv, list):
-            parts.append(f"luật ứng dụng: {len(ov)} → {len(nv)} mục")
-        else:
-            parts.append(f"{k}: {ov} → {nv}")
-    return "; ".join(parts[:4])
+    đào sâu vào time/web/apps, rút gọn ma trận lịch 7x48 và diễn giải
+    các bản ghi lệnh/duyệt yêu cầu khi old=None."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        parts = []
+        for k in sorted(set(old) | set(new)):
+            if k in ("updated_by", "issued_at", "signature", "version"):
+                continue
+            ov, nv = old.get(k), new.get(k)
+            if ov == nv:
+                continue
+            if k == "time" and isinstance(ov, dict) and isinstance(nv, dict):
+                for tk in sorted(set(ov) | set(nv)):
+                    if ov.get(tk) == nv.get(tk):
+                        continue
+                    if tk == "schedule":
+                        parts.append("lịch tuần 7×48 đã thay đổi")
+                    else:
+                        parts.append(f"{tk}: {ov.get(tk)} → {nv.get(tk)}")
+            elif k == "web" and isinstance(ov, dict) and isinstance(nv, dict):
+                for wk in sorted(set(ov) | set(nv)):
+                    if wk == "blocked_domains" or ov.get(wk) == nv.get(wk):
+                        continue
+                    if wk == "rules":
+                        old_r = ov.get(wk) or []
+                        new_r = nv.get(wk) or []
+                        old_d = {str(x.get("domain", "")) for x in old_r if isinstance(x, dict)}
+                        new_d = {str(x.get("domain", "")) for x in new_r if isinstance(x, dict)}
+                        added = sorted(d for d in (new_d - old_d) if d)
+                        removed = sorted(d for d in (old_d - new_d) if d)
+                        diff_txt = []
+                        if added:
+                            diff_txt.append("+" + ", ".join(added[:3]))
+                        if removed:
+                            diff_txt.append("-" + ", ".join(removed[:3]))
+                        extra = f" ({'; '.join(diff_txt)})" if diff_txt else ""
+                        parts.append(f"luật web: {len(old_r)} → {len(new_r)} mục{extra}")
+                    else:
+                        parts.append(f"web.{wk}: {ov.get(wk)} → {nv.get(wk)}")
+            elif k == "apps" and isinstance(ov, list) and isinstance(nv, list):
+                old_a = {str(x.get("name", "")) for x in ov if isinstance(x, dict)}
+                new_a = {str(x.get("name", "")) for x in nv if isinstance(x, dict)}
+                added = sorted(a for a in (new_a - old_a) if a)
+                removed = sorted(a for a in (old_a - new_a) if a)
+                diff_txt = []
+                if added:
+                    diff_txt.append("+" + ", ".join(added[:3]))
+                if removed:
+                    diff_txt.append("-" + ", ".join(removed[:3]))
+                extra = f" ({'; '.join(diff_txt)})" if diff_txt else ""
+                parts.append(f"luật ứng dụng: {len(ov)} → {len(nv)} mục{extra}")
+            else:
+                parts.append(f"{k}: {ov} → {nv}")
+        return "; ".join(parts[:4])
+    if isinstance(new, dict):
+        cmd_names = {
+            "lock_now": "Khóa máy ngay",
+            "unlock": "Mở khóa",
+            "grant_extra": "Cộng giờ",
+            "break_15": "Cho nghỉ 15 phút",
+            "pause_today": "Tạm dừng hôm nay",
+            "wipe_cache": "Xóa bộ đệm dữ liệu",
+        }
+        if "decision" in new:
+            verdict = "đồng ý" if new.get("decision") == "approved" else "từ chối"
+            detail = [f"quyết định: {verdict}"]
+            if new.get("subject"):
+                detail.append(str(new["subject"]))
+            elif new.get("minutes"):
+                detail.append(f"+{new['minutes']} phút")
+            if new.get("note"):
+                detail.append(f"ghi chú: {new['note']}")
+            return "; ".join(detail)
+        if new.get("type") in cmd_names:
+            label = cmd_names[new["type"]]
+            payload = new.get("payload") or {}
+            if new["type"] == "grant_extra" and isinstance(payload, dict) and payload.get("minutes"):
+                return f"lệnh: {label} (+{payload['minutes']} phút)"
+            return f"lệnh: {label}"
+        if "events_deleted" in new:
+            return (f"đã xóa {new.get('events_deleted', 0)} sự kiện, "
+                    f"{new.get('requests_deleted', 0)} yêu cầu")
+        parts = [f"{k}: {new[k]}" for k in sorted(new) if new[k] not in (None, "")]
+        return "; ".join(parts[:3])
+    return ""
 
 
 def audit_lines(rows: list) -> list[str]:
     labels = {"policy.update": "thay đổi chính sách", "command.create": "gửi lệnh từ xa",
-              "request.decide": "phản hồi yêu cầu của con", "consent.pairing": "ghép đôi thiết bị"}
+              "request.decide": "phản hồi yêu cầu của con", "consent.pairing": "ghép đôi thiết bị",
+              "child.data_deleted": "xóa toàn bộ dữ liệu hoạt động"}
     out = []
     for r in rows or []:
         when = _fmt_local_ts(r.get("ts"))
@@ -269,9 +324,9 @@ class TrayCore:
         except Exception:
             return None
 
-    def session_pulse(self, idle_sec, locked):
+    def session_pulse(self, idle_sec, locked, fg_pid=None):
         try:
-            return self.call("session_pulse", idle_sec=idle_sec, locked=locked)
+            return self.call("session_pulse", idle_sec=idle_sec, locked=locked, fg_pid=fg_pid)
         except Exception:
             return None
 
@@ -828,12 +883,13 @@ def run_tray() -> int:
     core.tray_ready(True)
 
     def _pulse():
+        fg = foreground_pid() if foreground_pid is not None else None
         if idle_seconds is not None and is_locked is not None:
-            core.session_pulse(idle_seconds(), is_locked())
+            core.session_pulse(idle_seconds(), is_locked(), fg_pid=fg)
         else:
             # Không đo được cảm biến phiên (môi trường lạ): vẫn gửi pulse
             # rỗng để giữ nhịp; service tự lùi về cách dò cục bộ.
-            core.session_pulse(None, None)
+            core.session_pulse(None, None, fg_pid=fg)
 
     stop_event = threading.Event()
     heartbeat = Heartbeat(

@@ -84,12 +84,13 @@ def in_windows(windows, when: datetime) -> bool:
 
 class AgentController:
     def __init__(self, store, pm, client=None, command_queue=None, on_notify=None,
-                 idle_fn=None, is_locked_fn=None):
+                 idle_fn=None, is_locked_fn=None, fg_pid_fn=None):
         self.store = store
         self.pm = pm
         self.client = client
         self.command_queue = command_queue if command_queue is not None else queue.Queue()
         self.on_notify = on_notify or (lambda note: None)
+        self._fg_pid = fg_pid_fn
         # idle_fn/is_locked_fn: nguon do trang thai phien dang nhap. Khi chay
         # duoi Windows Service (session 0), GetLastInputInfo/OpenInputDesktop
         # chi thay phien 0 -> idle tang vo han -> keeper ngung dem sau 300s
@@ -133,13 +134,14 @@ class AgentController:
         self._flush_sessions()
 
     # ------------------------------------------------------------ callbacks
-    def _emit(self, type_: str, subject: str = "", duration: float = 0) -> None:
+    def _emit(self, type_: str, subject: str = "", duration: float = 0,
+              ts: float | None = None) -> None:
         # Tiến trình hệ thống / cập nhật / tiện ích chạy nền không phải "ứng
         # dụng con đã dùng" — không ghi vào báo cáo sử dụng.
         if type_ in ("app_start", "app_stop") and is_system_process(subject):
             return
         try:
-            self.store.queue_event(type_, subject, duration, self.pm.version())
+            self.store.queue_event(type_, subject, duration, self.pm.version(), ts=ts)
         except Exception:
             pass
 
@@ -303,6 +305,11 @@ class AgentController:
                 return rule
         return None
 
+    @staticmethod
+    def _app_usage_key(rule, name: str, day: str) -> str:
+        ident = (rule.get("id") or rule.get("sha256") or rule.get("name") or name) if rule else name
+        return f"app_used_{str(ident).lower()}_{day}"
+
     def _scan_processes(self, dt_scan: float) -> None:
         now_mono = time.monotonic()
         when = self.keeper.trusted_now()
@@ -323,21 +330,63 @@ class AgentController:
 
         active = (not self.keeper._is_locked()) and (self.keeper._idle() < 300)
 
+        fg_pid = None
+        fg_exe = None
+        if self._fg_pid is not None:
+            try:
+                fg_pid = self._fg_pid()
+            except Exception:
+                fg_pid = None
+            if fg_pid is not None:
+                for exe, info in present.items():
+                    if is_system_process(info["name"], exe):
+                        continue
+                    if fg_pid in info.get("pids", []):
+                        fg_exe = exe
+                        break
+
+        user_exes = [exe for exe, info in present.items()
+                     if not is_system_process(info["name"], exe)]
+        share_dt = dt_scan / len(user_exes) if user_exes else 0.0
+
         # mở/đóng phiên — chỉ theo dõi ứng dụng thật (bỏ qua tiến trình hệ thống/
-        # cập nhật/tiện ích nền) và chỉ tích lũy khi máy đang mở, có thao tác.
-        for exe, info in present.items():
-            if is_system_process(info["name"], exe):
-                continue
+        # cập nhật/tiện ích nền); chỉ tính thời lượng cho ứng dụng đang foreground
+        # (hoặc chia đều khi không đo được foreground) để tổng không vượt giờ thật.
+        for exe in user_exes:
+            info = present[exe]
             if exe not in self._sessions:
-                self._sessions[exe] = {"name": info["name"], "start": now_mono,
-                                       "last_seen": now_mono, "active_sec": 0.0, "missed": 0}
+                self._sessions[exe] = {
+                    "name": info["name"], "start": now_mono,
+                    "last_seen": now_mono, "active_sec": 0.0, "missed": 0,
+                    "last_flush_hour": when.hour, "last_flush_date": day,
+                }
                 self._emit("app_start", info["name"])
             else:
                 sess = self._sessions[exe]
                 sess["last_seen"] = now_mono
                 sess["missed"] = 0
                 if active and "active_sec" in sess:
-                    sess["active_sec"] += dt_scan
+                    if self._fg_pid is not None and fg_pid is not None:
+                        if exe == fg_exe:
+                            sess["active_sec"] += dt_scan
+                    else:
+                        sess["active_sec"] += share_dt
+            sess = self._sessions[exe]
+            if "active_sec" in sess:
+                prev_hr = sess.get("last_flush_hour", when.hour)
+                prev_day = sess.get("last_flush_date", day)
+                if when.hour != prev_hr or day != prev_day:
+                    if sess["active_sec"] >= 3:
+                        in_hour = when.minute * 60 + when.second + when.microsecond / 1e6
+                        flush_ts = max(1.0, self.keeper.trusted_epoch() - in_hour - 1.0)
+                        self._emit("app_stop", sess["name"],
+                                   round(sess["active_sec"], 1), ts=flush_ts)
+                    sess["active_sec"] = 0.0
+                    sess["last_flush_hour"] = when.hour
+                    sess["last_flush_date"] = day
+                elif sess["active_sec"] >= 60.0:
+                    self._emit("app_stop", sess["name"], round(sess["active_sec"], 1))
+                    sess["active_sec"] = 0.0
         for exe in list(self._sessions):
             if exe not in present:
                 sess = self._sessions[exe]
@@ -360,7 +409,7 @@ class AgentController:
             category = (rule or {}).get("category") or "khac"
             cat_active.setdefault(category, []).append((exe, info, rule))
             if rule is not None and active:
-                key = f"app_used_{info['name'].lower()}_{day}"
+                key = self._app_usage_key(rule, info["name"], day)
                 self.store.kv_set(key, float(self.store.kv_get(key, 0) or 0) + dt_scan)
         blocked_exes: set[str] = set()
         for category, members in cat_active.items():
@@ -395,7 +444,7 @@ class AgentController:
                 self._block(exe, info, "outside_window",
                             f"Ngoài khung giờ được phép ({wins})")
             elif not stale and rule.get("daily_cap_min") is not None:
-                used = float(self.store.kv_get(f"app_used_{name.lower()}_{day}", 0) or 0)
+                used = float(self.store.kv_get(self._app_usage_key(rule, name, day), 0) or 0)
                 cap = float(rule["daily_cap_min"])
                 if cap <= 0 or used > cap * 60:
                     self._block(exe, info, "daily_cap",
@@ -412,7 +461,7 @@ class AgentController:
         self._emit("blocked_app", name)
         spam_key = f"{name}:{reason_kind}"
         now = time.monotonic()
-        if now - self._block_notified.get(spam_key, -1e18) > 300:
+        if now - self._block_notified.get(spam_key, -1e18) > 30:
             self._block_notified[spam_key] = now
             setter = (self.pm.current() or {}).get("updated_by")
             by_who = f"phụ huynh ({setter})" if setter else "phụ huynh"
@@ -540,9 +589,10 @@ class AgentController:
             pass
         status = self.keeper.status()
         resp = self.client.heartbeat({
-            "used_today_sec": int(status["used_min"] * 60),
+            "used_today_sec": int(round(self.keeper.used_today())),
+            "date": status["date"],
             "policy_version": self.pm.version(),
-            "status": "locked" if status["remaining_min"] <= 0 else "active",
+            "status": "locked" if (status["remaining_min"] <= 0 or self.keeper._is_locked()) else "active",
         })
         if not isinstance(resp, dict):
             return result

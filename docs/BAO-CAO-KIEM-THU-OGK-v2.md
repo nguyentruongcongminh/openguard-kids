@@ -166,3 +166,26 @@ thật, tray trên desktop thật, socket UDP:53, `install_agent.ps1`) — kiể
 - Giai doan 4 tren may tre that (Dell, 192.168.1.52) DAT: enroll xong; service WinSW chay thuong truc; Tray tu khoi dong; dem gio duoi service dung (pulse phien tu Tray); idle >= 5 phut dung dem theo thiet ke; het quota khoa that (Tray khoa trong phien); xin them gio duyet +15 ap dung dung so; chinh sach day tuc thoi tu dashboard; loc web DNS ca IPv4 127.0.0.1 lan IPv6 ::1 (chan youtube.com NXDOMAIN dung luat tuoi, youtubekids.com mo); bao cao web/app da loc nhieu 3 lop.
 - Chua kiem tay rieng: chan ung dung theo luat (vi du notepad.exe) - co trong bang nghiem thu buoc 9 cua HUONG-DAN-CAI-DAT-MAY-TRE.md cho nhom tu kiem.
 - Bo giao ban: source day du + 4 tai lieu moi (HUONG-DAN-CAI-DAT-SERVER, HUONG-DAN-CAI-DAT-MAY-TRE, KY-THUAT-MANG, BAO-CAO-THIET-KE) trong docs/. Hoi quy cuoi tren VM Linux: 32/32 + 22/22 + 11/11 PASS; cac tinh nang Windows da xac nhan tren may that nhu tren.
+
+## Phụ lục 17/12/2026 — Rà soát tiêu chí bắt buộc (BB) & sửa lỗi từ báo cáo kiểm thử thủ công
+
+Đối chiếu toàn bộ yêu cầu bắt buộc (BB) trong `MoTa_Doan_QLyViecSuDungPCCuaTre_40_rs3x` và kết quả kiểm thử thủ công (`[Mạng máy tính] Test Management.xlsx`), các điểm còn thiếu/lỗi đã được xử lý và kiểm chứng lại trên Windows 11 (Python 3.13.17):
+
+1. **Bộ đếm giờ & biểu đồ theo giờ trên Dashboard (Bug Report dòng 5–7):**
+   - Agent (`agent/tray.py`, `agent/service.py`, `agent/timekeeper.py`, `agent/controller.py`): truyền `fg_pid` cửa sổ foreground thực tế từ phiên của trẻ qua IPC `session_pulse`; chỉ tính thời lượng `app_stop` cho ứng dụng đang foreground (hoặc chia đều nếu không xác định được foreground), tự động cắt mốc mỗi 60 giây và khi qua giờ/ngày mới để tránh cộng dồn nhiều app chạy song song.
+   - Server (`server/app/models.py`, `server/app/main.py`) & Dashboard (`dashboard/index.html`): bổ sung bảng `daily_usage` lưu thời lượng sử dụng máy thực tế theo ngày từ `heartbeat`, hiển thị song song với tổng phút ứng dụng; phân bổ `app_stop` ngược qua từng khung giờ và giới hạn tối đa 60 phút/giờ (`<= 60.0`) trong `hourly_minutes`.
+2. **Tính tuổi theo ngày sinh & chính sách mặc định theo độ tuổi (comment B36, F2-05):**
+   - Bổ sung `compute_age()`, `age_group_for()`, `default_policy_for_age()` trong `shared/contract.py`; `server/app/policy.py` khởi tạo chính sách v1 theo nhóm tuổi (`6-11`, `12-15`, `16+`); `PUT /children/{id}` cho phép cập nhật hồ sơ; dashboard hiển thị tuổi + nhóm tuổi và thêm mẫu gợi ý 16+.
+3. **Minh bạch nhật ký kiểm toán phía trẻ & nhật ký hoạt động F3 (F4-08, F3-01):**
+   - `agent/tray.py`: `_change_summary()` hiển thị thêm chi tiết thêm/xóa luật web/app, lệnh điều khiển từ xa (`command.create`), phản hồi yêu cầu (`request.decide`), xóa dữ liệu (`child.data_deleted`).
+   - `server/app/main.py` & `dashboard/index.html`: bổ sung endpoint `GET /reports/{device_id}/events` (có kiểm tra IDOR và lọc nhiễu nền) và bảng xem nhật ký sự kiện F3 trong mục Báo cáo; hiển thị khối Tổng quan quản trị cho vai trò `admin`.
+4. **An toàn thời gian, nhận diện app, bảo mật & tài liệu (F1-08, F2, F5):**
+   - Chống đổi múi giờ (`TimeKeeper`: neo `anchor_tz_offset`, cảnh báo `clock_tamper` và giữ nguyên múi giờ gốc cho lịch 7×48).
+   - Bền hóa khóa bộ đếm `daily_cap_min` theo rule ID / SHA-256 khi đổi tên `.exe`; giảm throttle thông báo chặn ứng dụng xuống 30 giây.
+   - Kiểm tra `OGK_MASTER_KEY` ngay khi khởi động server (`validate_master_key()`), khử trùng lặp `event_id` ngay trong cùng lô `POST /device/events`, rate-limit `/device/refresh`, so sánh CSRF hằng thời gian (`hmac.compare_digest`), đồng bộ hướng dẫn tạo khóa 32-byte base64 ở `README.md` / `chay-server.example.ps1` / `HUONG_DAN_CAI_DAT_A_Z.md`, cập nhật bảng `PRIVACY.md` cho `daily_usage`.
+   - Thêm `_utf8_stdio()` cho `scripts/e2e_round2.py` và `scripts/acceptance_round3.py` để chạy ổn định qua pipe Windows.
+
+**Kết quả chạy lại toàn bộ 3 vòng sau khi sửa:**
+- Vòng 1 (`.\.venv\Scripts\python.exe -m pytest tests/ -q`): **93/93 PASS**
+- Vòng 2 (`.\.venv\Scripts\python.exe scripts\e2e_round2.py`): **24/24 PASS**
+- Vòng 3 (`.\.venv\Scripts\python.exe scripts\acceptance_round3.py`): **12/12 PASS**

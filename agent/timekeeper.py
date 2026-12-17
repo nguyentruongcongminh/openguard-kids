@@ -11,7 +11,7 @@ from __future__ import annotations
 import ctypes
 import os
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 try:
@@ -19,7 +19,7 @@ try:
 except Exception:
     win32api = None
 
-__all__ = ["idle_seconds", "is_locked", "TimeKeeper"]
+__all__ = ["idle_seconds", "is_locked", "foreground_pid", "TimeKeeper"]
 
 
 class _LastInputInfo(ctypes.Structure):
@@ -154,6 +154,58 @@ def is_locked() -> bool:
         return False
 
 
+def foreground_pid() -> int | None:
+    """Trả PID của cửa sổ đang active (foreground) trong phiên hiện tại."""
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        hwnd = u32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        pid_val = int(pid.value)
+        if pid_val <= 0:
+            return None
+        try:
+            import psutil
+            if (psutil.Process(pid_val).name() or "").lower() == "applicationframehost.exe":
+                child_pid = [None]
+                enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+                u32.EnumChildWindows.argtypes = [wintypes.HWND, enum_proc_t, wintypes.LPARAM]
+                u32.EnumChildWindows.restype = wintypes.BOOL
+
+                def _cb(chwnd, _lparam):
+                    cpid = wintypes.DWORD(0)
+                    u32.GetWindowThreadProcessId(chwnd, ctypes.byref(cpid))
+                    if cpid.value and int(cpid.value) != pid_val:
+                        child_pid[0] = int(cpid.value)
+                        return False
+                    return True
+
+                u32.EnumChildWindows(hwnd, enum_proc_t(_cb), 0)
+                if child_pid[0] is not None:
+                    return child_pid[0]
+        except Exception:
+            pass
+        return pid_val
+    except Exception:
+        return None
+
+
+def _local_tz_offset_sec() -> int:
+    try:
+        off = datetime.now().astimezone().utcoffset()
+        return int(off.total_seconds()) if off is not None else 0
+    except Exception:
+        return 0
+
+
 def _f(value, default=0.0) -> float:
     try:
         return float(value)
@@ -167,7 +219,8 @@ class TimeKeeper:
                  on_lock: Callable[[str], None] | None = None,
                  on_event: Callable[[str, str, float], None] | None = None,
                  on_alert: Callable[[str, dict], None] | None = None,
-                 mono_fn=None, wall_fn=None, is_locked_fn=None, idle_fn=None):
+                 mono_fn=None, wall_fn=None, is_locked_fn=None, idle_fn=None,
+                 tz_offset_fn=None):
         self.store = store
         self.pm = policy_manager
         self.on_warning = on_warning
@@ -178,6 +231,19 @@ class TimeKeeper:
         self._wall = wall_fn or time.time
         self._is_locked = is_locked_fn or is_locked
         self._idle = idle_fn or idle_seconds
+        self._tz_offset_fn = tz_offset_fn or _local_tz_offset_sec
+        cur_tz = int(self._tz_offset_fn())
+        saved_tz = self.store.kv_get("anchor_tz_offset")
+        if saved_tz is not None and str(saved_tz) != "":
+            try:
+                self._anchor_tz_offset = int(float(saved_tz))
+            except (TypeError, ValueError):
+                self._anchor_tz_offset = cur_tz
+                self.store.kv_set("anchor_tz_offset", cur_tz)
+        else:
+            self._anchor_tz_offset = cur_tz
+            self.store.kv_set("anchor_tz_offset", cur_tz)
+        self._last_tz_offset = self._anchor_tz_offset
         self._last_mono = None
         self._last_wall = None
         self._last_lock_mono = -1e18
@@ -201,7 +267,11 @@ class TimeKeeper:
         return self._wall()
 
     def trusted_now(self) -> datetime:
-        return datetime.fromtimestamp(self.trusted_epoch())
+        epoch = self.trusted_epoch()
+        if self._tz_offset_fn is _local_tz_offset_sec and int(self._tz_offset_fn()) == self._anchor_tz_offset:
+            return datetime.fromtimestamp(epoch)
+        tz = timezone(timedelta(seconds=self._anchor_tz_offset))
+        return datetime.fromtimestamp(epoch, tz=tz).replace(tzinfo=None)
 
     def effective_date(self) -> date:
         today = self.trusted_now().date()
@@ -372,6 +442,21 @@ class TimeKeeper:
                         pass
                 fired.append("clock_tamper")
         self._accumulate_offline(mono_now, wall_now)
+        # --- chống đổi múi giờ (vd UTC+7 -> UTC+4 để né lịch 7x48)
+        cur_tz = int(self._tz_offset_fn())
+        if abs(cur_tz - self._last_tz_offset) >= 1800:
+            if mono_now - self._last_alert_mono > 600:
+                self._last_alert_mono = mono_now
+                if self.on_alert:
+                    try:
+                        self.on_alert("clock_tamper", {
+                            "skew_seconds": cur_tz - self._last_tz_offset,
+                            "reason": "timezone_changed",
+                            "wall_now": wall_now})
+                    except Exception:
+                        pass
+                fired.append("clock_tamper")
+        self._last_tz_offset = cur_tz
         self._last_mono = mono_now
         self._last_wall = wall_now
 

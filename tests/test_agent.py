@@ -1208,3 +1208,181 @@ def test_background_processes_and_domains_filtered_from_stats(dns_setup):
     queried = [s for t, s in events if t == "domain_query"]
     assert "lienlacdientu.vn" in queried
     assert not any("microsoft" in d or "googleapis" in d for d in queried)
+
+
+def test_foreground_only_tracking_prevents_multi_app_double_count(tmp_path, monkeypatch):
+    import psutil
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    fake_procs = [
+        SimpleNamespace(pid=101, info={"pid": 101, "name": "chrome.exe",
+                                       "exe": r"C:\Apps\chrome.exe", "username": "child"}),
+        SimpleNamespace(pid=102, info={"pid": 102, "name": "notepad.exe",
+                                       "exe": r"C:\Apps\notepad.exe", "username": "child"}),
+        SimpleNamespace(pid=103, info={"pid": 103, "name": "code.exe",
+                                       "exe": r"C:\Apps\code.exe", "username": "child"}),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None: fake_procs)
+    store, pm = make_pm(tmp_path)
+    ctl = AgentController(store, pm, client=None,
+                          idle_fn=lambda: 0.0, is_locked_fn=lambda: False,
+                          fg_pid_fn=lambda: 101)
+    for _ in range(13):  # 12 * 5s = 60s tích lũy sau app_start
+        ctl._scan_processes(5.0)
+    evs = store.pop_queued_events(200)
+    stops = [e for e in evs if e["type"] == "app_stop"]
+    assert len(stops) == 1
+    assert stops[0]["subject"] == "chrome.exe" and stops[0]["duration_sec"] == 60.0
+
+    # Rollover sang giờ mới phải xả phần còn lại vào giờ cũ
+    store2, pm2 = make_pm(tmp_path / "roll")
+    clock = FakeClock(datetime(2026, 11, 16, 14, 59, 40).timestamp())
+    ctl2 = AgentController(store2, pm2, client=None,
+                           idle_fn=lambda: 0.0, is_locked_fn=lambda: False,
+                           fg_pid_fn=lambda: 101)
+    ctl2.keeper._mono = lambda: clock.mono
+    ctl2.keeper._wall = lambda: clock.wall
+    ctl2._scan_processes(5.0)  # tạo phiên lúc 14:59:40
+    clock.advance(5)
+    ctl2._scan_processes(5.0)  # +5s
+    clock.advance(5)
+    ctl2._scan_processes(5.0)  # +5s (10s)
+    clock.advance(15)          # sang 15:00:05
+    ctl2._scan_processes(5.0)
+    evs2 = store2.pop_queued_events(200)
+    stops2 = [e for e in evs2 if e["type"] == "app_stop"]
+    assert len(stops2) == 1
+    assert datetime.fromtimestamp(stops2[0]["ts"]).hour == 14
+
+
+def test_timezone_change_triggers_clock_tamper_and_pins_schedule(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    tz = {"sec": 7 * 3600}
+    utc7 = timezone(timedelta(hours=7))
+    wall_2115 = datetime(2026, 11, 16, 21, 15, tzinfo=utc7).timestamp()
+    clock = FakeClock(wall_2115)
+    store, pm = make_pm(tmp_path)
+    events, warnings, locks, alerts = [], [], [], []
+    keeper = TimeKeeper(
+        store, pm,
+        on_warning=lambda rem, stage: warnings.append((rem, stage)),
+        on_lock=lambda reason: locks.append(reason),
+        on_event=lambda t, s, d: events.append((t, s, d)),
+        on_alert=lambda k, det: alerts.append((k, det)),
+        mono_fn=lambda: clock.mono, wall_fn=lambda: clock.wall,
+        is_locked_fn=lambda: False, idle_fn=lambda: 0.0,
+        tz_offset_fn=lambda: tz["sec"],
+    )
+    # Đổi múi giờ từ UTC+7 -> UTC+4 (-3h) để cố né giờ khóa 21:00
+    tz["sec"] = 4 * 3600
+    clock.advance(1)
+    fired = keeper.tick()
+    assert "clock_tamper" in fired
+    assert any(k == "clock_tamper" and d.get("reason") == "timezone_changed" for k, d in alerts)
+    assert keeper.trusted_now().hour == 21
+    assert locks == ["schedule"]
+
+
+def test_app_daily_cap_survives_exe_rename_via_sha256(tmp_path):
+    import hashlib
+
+    src = (os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "PING.EXE")
+           if os.name == "nt" else "/bin/sleep")
+    run_args = ["-n", "60", "127.0.0.1"] if os.name == "nt" else ["60"]
+    raw_bytes = open(src, "rb").read()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+
+    app1 = tmp_path / "game_a.exe"
+    app1.write_bytes(raw_bytes)
+    app1.chmod(0o755)
+    app2 = tmp_path / "renamed_study.exe"
+    app2.write_bytes(raw_bytes)
+    app2.chmod(0o755)
+
+    store, pm = make_pm(tmp_path, lambda d: d.update({
+        "apps": [{"id": "rule1", "name": "game_a.exe", "sha256": digest,
+                  "action": "allow", "category": "hoc_tap", "windows": [],
+                  "daily_cap_min": 1}],
+    }))
+    ctl = AgentController(store, pm, client=None,
+                          idle_fn=lambda: 0.0, is_locked_fn=lambda: False)
+    p1 = subprocess.Popen([str(app1)] + run_args)
+    try:
+        time.sleep(0.2)
+        ctl._scan_processes(50.0)
+        assert p1.poll() is None  # 50s < 60s -> chưa khóa
+    finally:
+        if p1.poll() is None:
+            p1.kill()
+            p1.wait(timeout=5)
+
+    p2 = subprocess.Popen([str(app2)] + run_args)
+    try:
+        time.sleep(0.2)
+        ctl._scan_processes(20.0)  # tổng 70s > 60s -> phải chặn cả khi đã đổi tên
+        time.sleep(0.3)
+        assert p2.poll() is not None
+    finally:
+        if p2.poll() is None:
+            p2.kill()
+
+
+def test_independent_group_budgets_study_unlimited_game_capped(tmp_path):
+    src = (os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "PING.EXE")
+           if os.name == "nt" else "/bin/sleep")
+    run_args = ["-n", "60", "127.0.0.1"] if os.name == "nt" else ["60"]
+    raw_bytes = open(src, "rb").read()
+    study_bin = tmp_path / "study_app.exe"
+    game_bin = tmp_path / "game_app.exe"
+    study_bin.write_bytes(raw_bytes)
+    game_bin.write_bytes(raw_bytes)
+    study_bin.chmod(0o755)
+    game_bin.chmod(0o755)
+
+    store, pm = make_pm(tmp_path, lambda d: (
+        d["time"].update({"group_budgets_min": {"hoc_tap": None, "giai_tri": 60, "game": 0, "khac": None}}),
+        d.update({"apps": [
+            {"id": "s1", "name": "study_app.exe", "sha256": None, "action": "allow",
+             "category": "hoc_tap", "windows": [], "daily_cap_min": None},
+            {"id": "g1", "name": "game_app.exe", "sha256": None, "action": "allow",
+             "category": "game", "windows": [], "daily_cap_min": None},
+        ]}),
+    ))
+    ctl = AgentController(store, pm, client=None,
+                          idle_fn=lambda: 0.0, is_locked_fn=lambda: False)
+    ps = subprocess.Popen([str(study_bin)] + run_args)
+    pg = subprocess.Popen([str(game_bin)] + run_args)
+    try:
+        time.sleep(0.3)
+        ctl._scan_processes(5.0)
+        time.sleep(0.3)
+        assert pg.poll() is not None, "game_app phải bị dừng khi game=0"
+        assert ps.poll() is None, "study_app (hoc_tap=None) phải tiếp tục chạy"
+    finally:
+        for p in (ps, pg):
+            if p.poll() is None:
+                p.kill()
+
+
+def test_audit_lines_shows_command_and_request_details():
+    from agent.tray import _change_summary, audit_lines
+    from shared.contract import default_schedule
+
+    s_cmd = _change_summary(None, {"device_id": 1, "type": "grant_extra", "payload": {"minutes": 25}})
+    assert "Cộng giờ" in s_cmd and "+25 phút" in s_cmd
+    s_dec = _change_summary(None, {"decision": "approved", "subject": "hocmai.vn", "note": "hoc bai"})
+    assert "đồng ý" in s_dec and "hocmai.vn" in s_dec and "hoc bai" in s_dec
+    s_del = _change_summary(None, {"events_deleted": 12, "requests_deleted": 2})
+    assert "12 sự kiện" in s_del
+    s_pol = _change_summary(
+        {"web": {"rules": []}, "time": {"schedule": default_schedule()}},
+        {"web": {"rules": [{"domain": "example.com", "action": "allow"}]}, "time": {"schedule": default_schedule()}},
+    )
+    assert "+example.com" in s_pol
+    lines = audit_lines([
+        {"actor": "parent@e.com", "action": "command.create", "old": None,
+         "new": {"device_id": 1, "type": "lock_now"}, "ip": "127.0.0.1", "ts": "2026-12-17T06:00:00Z"},
+    ])
+    assert "Khóa máy ngay" in lines[0] and "127.0.0.1" in lines[0]

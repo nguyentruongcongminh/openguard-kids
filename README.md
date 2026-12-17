@@ -106,7 +106,7 @@ hóa khóa chính sách của từng thiết bị đã ghép đôi; đổi khóa
 ghép đôi thì các máy trẻ phải ghép đôi lại.
 
 ```powershell
-.\.venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(48))"
+.\.venv\Scripts\python -c "import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"
 ```
 
 Lưu khóa vào trình quản lý mật khẩu. **Không bao giờ đưa khóa chủ vào repo**

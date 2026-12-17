@@ -551,3 +551,147 @@ def test_login_rate_limit():
         assert 429 in codes, codes
     finally:
         _rate_buckets.clear()
+
+
+def test_child_age_calculation_and_age_based_default_policy():
+    from datetime import date, timedelta
+    from shared.contract import compute_age
+
+    assert compute_age(date(2017, 5, 1), today=date(2026, 12, 17)) == 9
+    assert compute_age(date(2014, 12, 20), today=date(2026, 12, 17)) == 11
+    p = ParentSession()
+    p.login_ok()
+    future_dob = (date.today() + timedelta(days=30)).isoformat()
+    assert p.post("/children", {"name": "Future", "dob": future_dob}).status_code == 422
+
+    yr = date.today().year
+    c6 = p.post("/children", {"name": "Be 9", "dob": f"{yr - 9}-01-01"}).json()
+    c13 = p.post("/children", {"name": "Be 13", "dob": f"{yr - 13}-01-01"}).json()
+    c17 = p.post("/children", {"name": "Be 17", "dob": f"{yr - 17}-01-01"}).json()
+    assert c6["age"] == 9 and c6["age_group"] == "6-11"
+    assert c13["age"] == 13 and c13["age_group"] == "12-15"
+    assert c17["age"] == 17 and c17["age_group"] == "16+"
+
+    d6 = p.pair_device(c6["id"], "May 6-11")
+    d13 = p.pair_device(c13["id"], "May 12-15")
+    d17 = p.pair_device(c17["id"], "May 16+")
+    pol6 = p.get(f"/policy/{d6['device_id']}").json()
+    pol13 = p.get(f"/policy/{d13['device_id']}").json()
+    pol17 = p.get(f"/policy/{d17['device_id']}").json()
+    assert pol6["time"]["quota_weekday_min"] == 90
+    assert pol6["web"]["category_policy"]["tro_choi"] == "block"
+    assert pol13["time"]["quota_weekday_min"] == 120
+    assert pol13["web"]["category_policy"]["tro_choi"] == "allow"
+    assert pol13["web"]["category_policy"]["mang_xa_hoi"] == "block"
+    assert pol17["time"]["quota_weekday_min"] == 150
+    assert pol17["web"]["category_policy"]["mang_xa_hoi"] == "allow"
+    assert pol17["web"]["category_policy"]["khong_phu_hop"] == "block"
+
+    upd = p.put(f"/children/{c6['id']}", {"name": "Be 10", "dob": f"{yr - 10}-01-01"})
+    assert upd.status_code == 200 and upd.json()["age"] == 10 and upd.json()["name"] == "Be 10"
+
+
+def test_daily_usage_screen_time_and_hourly_split_cap():
+    from datetime import datetime, time as dtime
+    from app.models import DailyUsage
+
+    p, child, dev = enrolled_parent()
+    did = dev["device_id"]
+    c = TestClient(app)
+    today = datetime.now().date()
+    r = c.post("/device/heartbeat", json={"used_today_sec": 2280, "date": today.isoformat()},
+               headers=dev_headers(dev))
+    assert r.status_code == 200
+    ts_1930 = datetime.combine(today, dtime(19, 30)).timestamp()
+    events = [ev("app_stop", "chrome.exe", 5400, ts_1930),
+              ev("app_stop", "notepad.exe", 5400, ts_1930)]
+    assert push_events(dev, events).status_code == 201
+    rep = p.get(f"/reports/{did}").json()
+    assert rep["screen_time_minutes"] == 38.0
+    assert all(m <= 60.0 for m in rep["hourly_minutes"]), rep["hourly_minutes"]
+    assert rep["hourly_minutes"][18] == 60.0
+    assert rep["hourly_minutes"][19] == 60.0
+    wk = p.get(f"/reports/{did}/week").json()
+    assert wk["days"][-1]["screen_time_minutes"] == 38.0
+
+    # Delete child data wipes DailyUsage too
+    assert p.delete(f"/children/{child['id']}/data").status_code == 200
+    assert p.get(f"/reports/{did}").json()["screen_time_minutes"] is None
+
+    # 90-day retention purges old DailyUsage
+    db = SessionLocal()
+    try:
+        db.add(DailyUsage(device_id=did, day="2020-01-01", used_sec=600))
+        db.commit()
+        out = purge_old_data(db)
+        assert out["daily_usage_deleted"] >= 1
+    finally:
+        db.close()
+
+
+def test_device_events_report_endpoint_and_idor():
+    p, child, dev = enrolled_parent()
+    did = dev["device_id"]
+    now = time.time()
+    events = [
+        ev("app_stop", "chrome.exe", 120, now),
+        ev("app_stop", "backgroundTaskHost.exe", 120, now),
+        ev("domain_query", "hocmai.vn", 0, now),
+        ev("domain_query", "googleapis.com", 0, now),
+        ev("blocked_domain", "facebook.com", 0, now),
+    ]
+    assert push_events(dev, events).status_code == 201
+    rows = p.get(f"/reports/{did}/events").json()
+    subjects = [r["subject"] for r in rows]
+    assert "chrome.exe" in subjects and "hocmai.vn" in subjects and "facebook.com" in subjects
+    assert "backgroundTaskHost.exe" not in subjects and "googleapis.com" not in subjects
+    blk = p.get(f"/reports/{did}/events?type=blocked_domain").json()
+    assert len(blk) == 1 and blk[0]["subject"] == "facebook.com"
+    assert p.get(f"/reports/{did}/events?type=invalid_type").status_code == 422
+    other = ParentSession()
+    other.login_ok()
+    assert other.get(f"/reports/{did}/events").status_code == 404
+
+
+def test_events_in_batch_duplicate_idempotency():
+    p, child, dev = enrolled_parent()
+    e1 = ev("app_stop", "chrome.exe", 60)
+    r = push_events(dev, [e1, e1])
+    assert r.status_code == 201
+    assert r.json() == {"accepted": 1, "duplicates": 1}, r.text
+
+
+def test_master_key_validation_whitespace_urlsafe_and_invalid(monkeypatch):
+    import base64
+    import secrets
+    import pytest
+    from app.security import _master_key
+
+    good = base64.b64encode(secrets.token_bytes(32)).decode()
+    monkeypatch.setenv("OGK_MASTER_KEY", f"  {good} \n")
+    assert len(_master_key()) == 32
+
+    good_url = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+    monkeypatch.setenv("OGK_MASTER_KEY", good_url)
+    assert len(_master_key()) == 32
+
+    bad_48 = secrets.token_urlsafe(48)
+    monkeypatch.setenv("OGK_MASTER_KEY", bad_48)
+    with pytest.raises(RuntimeError, match="32 bytes"):
+        _master_key()
+
+
+def test_child_audit_includes_command_payload_and_request_details():
+    p, child, dev = enrolled_parent()
+    did = dev["device_id"]
+    c = TestClient(app)
+    r = p.post("/commands", {"device_id": did, "type": "grant_extra", "payload": {"minutes": 25}})
+    assert r.status_code == 201
+    req = c.post("/device/requests", json={"type": "extra_time", "minutes": 25,
+                                           "reason": "lam bai"}, headers=dev_headers(dev)).json()
+    assert p.post(f"/requests/{req['id']}/decide", {"decision": "approved", "note": "ok"}).status_code == 200
+    rows = c.get("/child/audit", headers=dev_headers(dev)).json()
+    cmds = [a for a in rows if a["action"] == "command.create"]
+    decs = [a for a in rows if a["action"] == "request.decide"]
+    assert cmds and cmds[0]["new"]["payload"] == {"minutes": 25}
+    assert decs and decs[0]["new"]["decision"] == "approved" and decs[0]["new"]["note"] == "ok"

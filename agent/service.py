@@ -36,7 +36,7 @@ try:
     from agent.ipc import IPCServer
     from agent.local_store import LocalStore
     from agent.policy import PolicyManager
-    from agent.timekeeper import idle_seconds, is_locked
+    from agent.timekeeper import foreground_pid, idle_seconds, is_locked
 except ImportError:
     from client import ServerClient, WSListener
     from config import CONFIG_DIR, load_config, save_config, write_tray_info
@@ -45,7 +45,7 @@ except ImportError:
     from ipc import IPCServer
     from local_store import LocalStore
     from policy import PolicyManager
-    from timekeeper import idle_seconds, is_locked
+    from timekeeper import foreground_pid, idle_seconds, is_locked
 
 import sys as _sys
 from pathlib import Path as _Path
@@ -94,7 +94,7 @@ def build_runtime(on_fatal=None):
     # tre 17/11/2026). Probe: co pulse moi (<= 90s) thi tin Tray; qua han thi
     # lui ve ham cuc bo (hanh vi cu, khong te hon).
     state = {"tray_icon_ok": None, "fatal": False,
-             "session": {"idle": None, "locked": None, "at": 0.0},
+             "session": {"idle": None, "locked": None, "fg_pid": None, "at": 0.0},
              # Watchdog tray (F5.8, luật vòng sửa 3): session_since = mốc
              # monotonic từ khi phiên đăng nhập hiện tại được thấy liên tục
              # (None = đang không có phiên); last_watchdog_at để nhận biết
@@ -114,8 +114,15 @@ def build_runtime(on_fatal=None):
             return s["locked"]
         return is_locked()
 
+    def _probe_fg_pid():
+        s = state["session"]
+        if s["at"] > 0 and time.time() - s["at"] <= 90:
+            return s["fg_pid"]
+        return foreground_pid()
+
     controller = AgentController(store, pm, client, command_queue, on_notify=hub.push,
-                                 idle_fn=_probe_idle, is_locked_fn=_probe_locked)
+                                 idle_fn=_probe_idle, is_locked_fn=_probe_locked,
+                                 fg_pid_fn=_probe_fg_pid)
 
     try:
         dns = DnsProxy(pm, bind=("127.0.0.1", 53),
@@ -216,15 +223,23 @@ def build_runtime(on_fatal=None):
         return {"acknowledged": True}
 
     def ipc_session_pulse(params):
-        # Tray (phien cua tre) bao idle/lock that moi ~3s; probe cua keeper
-        # doc tu state["session"] - xem _probe_idle/_probe_locked o tren.
+        # Tray (phien cua tre) bao idle/lock/fg_pid that moi ~3s; probe cua keeper
+        # va controller doc tu state["session"] - xem _probe_* o tren.
         try:
             idle_val = float(params.get("idle_sec"))
         except (TypeError, ValueError):
             idle_val = None
+        raw_fg = params.get("fg_pid")
+        try:
+            fg_val = int(raw_fg) if raw_fg is not None else None
+            if fg_val is not None and fg_val <= 0:
+                fg_val = None
+        except (TypeError, ValueError):
+            fg_val = None
         state["session"] = {"idle": idle_val,
                             "locked": (None if params.get("locked") is None
                                        else bool(params.get("locked"))),
+                            "fg_pid": fg_val,
                             "at": time.time()}
         return {"acknowledged": True}
 

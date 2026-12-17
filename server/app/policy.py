@@ -2,14 +2,13 @@
 import csv
 import os
 import sys
-from datetime import datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-from shared.contract import (DOH_ENDPOINTS, default_policy_document,  # noqa: E402
+from shared.contract import (DOH_ENDPOINTS, default_policy_for_age,  # noqa: E402
                              domain_matches, is_never_blocked, normalize_domain,
                              sign_policy)
 
-from .models import DomainCategory, Policy
+from .models import DomainCategory, Policy, utcnow
 from .security import decrypt_field
 
 _DATA = os.path.join(os.path.dirname(__file__), "..", "data", "domain_categories.csv")
@@ -69,7 +68,11 @@ def compute_blocked_domains(db, doc: dict) -> list:
 def get_or_create_policy(db, device) -> Policy:
     row = db.query(Policy).filter_by(device_id=device.id).first()
     if row is None:
-        doc = default_policy_document(device.id, device.child_id)
+        child = getattr(device, "child", None)
+        dob = child.dob if child is not None else None
+        doc = default_policy_for_age(device.id, device.child_id, dob)
+        parent = getattr(child, "parent", None) if child is not None else None
+        doc["updated_by"] = parent.email if parent is not None else "chính sách mặc định"
         doc.pop("signature", None)
         row = Policy(device_id=device.id, version=doc["version"], document=doc)
         db.add(row)
@@ -89,7 +92,7 @@ def issue_policy(db, device) -> dict:
     doc["device_id"] = device.id
     doc["child_id"] = device.child_id
     doc["version"] = row.version
-    doc["issued_at"] = datetime.utcnow().isoformat() + "Z"
+    doc["issued_at"] = utcnow().isoformat() + "Z"
     doc["web"] = dict(doc.get("web", {}))
     doc["web"]["blocked_domains"] = compute_blocked_domains(db, doc)
     doc["signature"] = sign_policy(doc, device_policy_key(db, device))
@@ -107,7 +110,7 @@ def bump_policy(db, device, mutate, actor: str, ip, audit_fn) -> dict:
     doc.pop("signature", None)
     row.document = doc
     row.version += 1
-    row.updated_at = datetime.utcnow()
+    row.updated_at = utcnow()
     db.commit()
     audit_fn(db, device.child.parent, actor, "policy.update", ip, old, doc)
     return issue_policy(db, device)

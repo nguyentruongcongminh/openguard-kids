@@ -11,7 +11,7 @@ import hashlib
 import hmac
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 # ---------------------------------------------------------------- hằng số
 DOMAIN_CATEGORIES = (
@@ -30,6 +30,42 @@ DEFAULT_CATEGORY_POLICY = {
     "tro_choi": "block",
     "khong_phu_hop": "block",
     "chua_phan_loai": "allow",
+}
+AGE_GROUP_CATEGORY_POLICY = {
+    "6-11": dict(DEFAULT_CATEGORY_POLICY),
+    "12-15": {
+        "giao_duc": "allow",
+        "giai_tri": "allow",
+        "mang_xa_hoi": "block",
+        "tro_choi": "allow",
+        "khong_phu_hop": "block",
+        "chua_phan_loai": "allow",
+    },
+    "16+": {
+        "giao_duc": "allow",
+        "giai_tri": "allow",
+        "mang_xa_hoi": "allow",
+        "tro_choi": "allow",
+        "khong_phu_hop": "block",
+        "chua_phan_loai": "allow",
+    },
+}
+AGE_GROUP_DEFAULTS = {
+    "6-11": {
+        "quota_weekday_min": 90,
+        "quota_weekend_min": 150,
+        "group_budgets_min": {"hoc_tap": None, "giai_tri": 60, "game": 45, "khac": None},
+    },
+    "12-15": {
+        "quota_weekday_min": 120,
+        "quota_weekend_min": 180,
+        "group_budgets_min": {"hoc_tap": None, "giai_tri": 90, "game": 60, "khac": None},
+    },
+    "16+": {
+        "quota_weekday_min": 150,
+        "quota_weekend_min": 240,
+        "group_budgets_min": {"hoc_tap": None, "giai_tri": 120, "game": 90, "khac": None},
+    },
 }
 APP_CATEGORIES = ("hoc_tap", "giai_tri", "game", "khac")
 
@@ -153,6 +189,38 @@ def schedule_allows(schedule, when: datetime) -> bool:
 
 
 # ---------------------------------------------------------------- policy
+def compute_age(dob: date | str | None, today: date | None = None) -> int | None:
+    """Tính tuổi theo ngày sinh."""
+    if dob is None:
+        return None
+    if isinstance(dob, str):
+        s = dob.strip()
+        if not s:
+            return None
+        try:
+            d = date.fromisoformat(s[:10])
+        except ValueError:
+            return None
+    elif isinstance(dob, datetime):
+        d = dob.date()
+    elif isinstance(dob, date):
+        d = dob
+    else:
+        return None
+    ref = today or date.today()
+    age = ref.year - d.year - ((ref.month, ref.day) < (d.month, d.day))
+    return max(0, age)
+
+
+def age_group_for(age: int | None) -> str:
+    """Nhóm tuổi mặc định: 6-11, 12-15, hoặc 16+."""
+    if age is None or age <= 11:
+        return "6-11"
+    if age <= 15:
+        return "12-15"
+    return "16+"
+
+
 def default_policy_document(device_id: int, child_id: int) -> dict:
     return {
         "device_id": int(device_id),
@@ -177,6 +245,20 @@ def default_policy_document(device_id: int, child_id: int) -> dict:
         },
         "signature": "",
     }
+
+
+def default_policy_for_age(device_id: int, child_id: int,
+                           dob: date | str | None = None,
+                           today: date | None = None) -> dict:
+    """Chính sách mặc định khởi tạo theo nhóm tuổi dựa trên ngày sinh của trẻ."""
+    doc = default_policy_document(device_id, child_id)
+    group = age_group_for(compute_age(dob, today))
+    defaults = AGE_GROUP_DEFAULTS[group]
+    doc["time"]["quota_weekday_min"] = defaults["quota_weekday_min"]
+    doc["time"]["quota_weekend_min"] = defaults["quota_weekend_min"]
+    doc["time"]["group_budgets_min"] = dict(defaults["group_budgets_min"])
+    doc["web"]["category_policy"] = dict(AGE_GROUP_CATEGORY_POLICY[group])
+    return doc
 
 
 def canonical_policy(doc: dict) -> bytes:

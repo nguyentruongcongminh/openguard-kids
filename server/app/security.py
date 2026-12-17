@@ -6,6 +6,7 @@
 - Token thiết bị/phụ huynh: chỉ lưu hash SHA-256 phía server.
 """
 import base64
+import binascii
 import hashlib
 import os
 import secrets
@@ -29,11 +30,23 @@ def verify_password(pw: str, stored: str) -> bool:
 
 
 def _master_key() -> bytes:
-    raw = os.getenv("OGK_MASTER_KEY", "")
+    raw = os.getenv("OGK_MASTER_KEY", "").strip()
     if raw:
-        key = base64.b64decode(raw)
+        padded = raw + "=" * (-len(raw) % 4)
+        try:
+            key = (base64.urlsafe_b64decode(padded)
+                   if ("-" in raw or "_" in raw)
+                   else base64.b64decode(padded, validate=True))
+        except (ValueError, binascii.Error) as exc:
+            raise RuntimeError(
+                "OGK_MASTER_KEY must be valid base64 encoding 32 bytes. "
+                'Generate with: python -c "import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"'
+            ) from exc
         if len(key) != 32:
-            raise RuntimeError("OGK_MASTER_KEY must decode to 32 bytes")
+            raise RuntimeError(
+                f"OGK_MASTER_KEY must decode to 32 bytes (got {len(key)} bytes). "
+                'Generate with: python -c "import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"'
+            )
         return key
     if not _DEV:
         raise RuntimeError("OGK_MASTER_KEY is required in production")
@@ -47,6 +60,11 @@ def _master_key() -> bytes:
         print("WARNING: OGK_MASTER_KEY not set — using an ephemeral key (lab mode).",
               file=sys.stderr)
         return _EPHEMERAL
+
+
+def validate_master_key() -> None:
+    """Kiểm tra OGK_MASTER_KEY ngay khi khởi động server để phát hiện sớm lỗi cấu hình."""
+    _master_key()
 
 
 def encrypt_field(plaintext: str) -> str:

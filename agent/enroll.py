@@ -9,6 +9,7 @@ import argparse
 import os
 import platform
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -96,6 +97,7 @@ def main() -> int:
         "child_name": data.get("child_name") or "",
         "access_token": data["access_token"],
         "refresh_token": data["refresh_token"],
+        "access_expires_at": time.time() + float(data.get("access_expires_in", 900)),
         "policy_key": data["policy_key"],
         "cert_fingerprint": cert_fp or data.get("server_cert_fingerprint") or "",
     })

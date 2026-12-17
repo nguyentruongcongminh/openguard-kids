@@ -1,10 +1,15 @@
 """OGK-Server — mô hình dữ liệu v2 (khớp kiến trúc đã duyệt 13/11/2026)."""
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import (JSON, Boolean, Column, Date, DateTime, Float, ForeignKey,
-                        Integer, String, create_engine, event, text)
+                        Integer, String, UniqueConstraint, create_engine, event, text)
 from sqlalchemy.orm import DeclarativeBase, relationship, sessionmaker
+
+
+def utcnow() -> datetime:
+    """UTC naive timestamp (khớp kiểu cột SQLite hiện tại, tránh DeprecationWarning)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 DB_PATH = os.getenv("OGK_DB_PATH", "ogk.db")
 engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
@@ -42,7 +47,7 @@ class Parent(Base):
     role = Column(String, default="parent", nullable=False)  # parent | child-view | admin
     failed_attempts = Column(Integer, default=0, nullable=False)
     locked_until = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
     children = relationship("Child", back_populates="parent", cascade="all, delete-orphan")
 
 
@@ -54,7 +59,7 @@ class WebSession(Base):
     parent_id = Column(ForeignKey("parents.id"), nullable=False, index=True)
     csrf_token = Column(String, nullable=False)
     ip = Column(String, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
     expires_at = Column(DateTime, nullable=False)
 
 
@@ -75,7 +80,7 @@ class PairingCode(Base):
     code_hash = Column(String, unique=True, index=True, nullable=False)
     parent_id = Column(ForeignKey("parents.id"), nullable=False)
     child_id = Column(ForeignKey("children.id"), nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
     expires_at = Column(DateTime, nullable=False)
     used_at = Column(DateTime, nullable=True)
 
@@ -90,7 +95,7 @@ class Device(Base):
     access_expires_at = Column(DateTime, nullable=True)
     refresh_token_hash = Column(String, unique=True, index=True, nullable=True)
     policy_key_enc = Column(String, nullable=False)  # AES-GCM(khóa HMAC của policy)
-    enrolled_at = Column(DateTime, default=datetime.utcnow)
+    enrolled_at = Column(DateTime, default=utcnow)
     last_seen = Column(DateTime, nullable=True)
     last_used_today_sec = Column(Integer, nullable=True)
     last_policy_version = Column(Integer, nullable=True)
@@ -106,7 +111,7 @@ class Policy(Base):
     device_id = Column(ForeignKey("devices.id"), unique=True, nullable=False, index=True)
     version = Column(Integer, default=1, nullable=False)
     document = Column(JSON, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class UsageEvent(Base):
@@ -121,7 +126,18 @@ class UsageEvent(Base):
     duration_sec = Column(Float, default=0)
     policy_id = Column(Integer, nullable=False)  # = policy version lúc xảy ra sự kiện
     ts_epoch = Column(Float, nullable=False, index=True)
-    received_at = Column(DateTime, default=datetime.utcnow)
+    received_at = Column(DateTime, default=utcnow)
+
+
+class DailyUsage(Base):
+    """Thời lượng sử dụng máy thực tế theo ngày do agent gửi qua heartbeat."""
+    __tablename__ = "daily_usage"
+    id = Column(Integer, primary_key=True)
+    device_id = Column(ForeignKey("devices.id"), nullable=False, index=True)
+    day = Column(String, nullable=False, index=True)
+    used_sec = Column(Integer, default=0, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    __table_args__ = (UniqueConstraint("device_id", "day", name="uq_daily_usage_device_day"),)
 
 
 class Command(Base):
@@ -132,7 +148,7 @@ class Command(Base):
     payload = Column(JSON, default=dict)
     status = Column(String, default="pending")  # pending|sent|done
     created_by = Column(String, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
     ack_at = Column(DateTime, nullable=True)
 
 
@@ -147,7 +163,7 @@ class ChildRequest(Base):
     reason = Column(String, default="")
     status = Column(String, default="pending")  # pending|approved|rejected
     decision_note = Column(String, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
     decided_at = Column(DateTime, nullable=True)
 
 
@@ -161,7 +177,7 @@ class AuditLog(Base):
     ip = Column(String, nullable=True)
     old = Column(JSON, nullable=True)
     new = Column(JSON, nullable=True)
-    ts = Column(DateTime, default=datetime.utcnow, index=True)
+    ts = Column(DateTime, default=utcnow, index=True)
 
 
 class DomainCategory(Base):

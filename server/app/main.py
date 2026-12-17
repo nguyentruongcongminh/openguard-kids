@@ -4,6 +4,7 @@ Phụ huynh: cookie session HttpOnly + CSRF (F5). Thiết bị: mã ghép đôi 
 access token 15 phút + refresh token, policy document có version + HMAC.
 """
 import asyncio
+import hmac
 import os
 import re
 import sys
@@ -11,7 +12,7 @@ import time as time_mod
 import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from datetime import date as date_cls, datetime, time, timedelta
+from datetime import date as date_cls, datetime, time, timedelta, timezone
 
 import pyotp
 from fastapi import (Depends, FastAPI, Header, HTTPException, Query, Request,
@@ -22,17 +23,17 @@ from sqlalchemy.orm import Session
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from shared.contract import (APP_CATEGORIES, COMMAND_TYPES, EVENT_TYPES,  # noqa: E402
-                             is_background_domain, is_never_blocked,
-                             is_system_process, is_valid_domain,
-                             normalize_domain, validate_event)
+                             age_group_for, compute_age, is_background_domain,
+                             is_never_blocked, is_system_process,
+                             is_valid_domain, normalize_domain, validate_event)
 
-from .models import (AuditLog, Base, Child, ChildRequest, Command, Device,  # noqa: E402
-                     DomainCategory, PairingCode, Parent, Policy, UsageEvent,
-                     WebSession, SessionLocal, engine, ensure_schema_migrations,
-                     get_db)
+from .models import (AuditLog, Base, Child, ChildRequest, Command, DailyUsage,  # noqa: E402
+                     Device, DomainCategory, PairingCode, Parent, Policy,
+                     UsageEvent, WebSession, SessionLocal, engine,
+                     ensure_schema_migrations, get_db, utcnow)
 from .policy import bump_policy, get_or_create_policy, issue_policy, seed_domain_categories
 from .security import (decrypt_field, encrypt_field, hash_password, hash_token,  # noqa: E402
-                       new_token, verify_password)
+                       new_token, validate_master_key, verify_password)
 
 SESSION_COOKIE = "ogk_session"
 SESSION_HOURS = 12
@@ -180,7 +181,7 @@ def get_session(request: Request, db: Session = Depends(get_db)):
     if not raw:
         raise HTTPException(401, "not logged in")
     sess = db.query(WebSession).filter_by(token_hash=hash_token(raw)).first()
-    if not sess or sess.expires_at < datetime.utcnow():
+    if not sess or sess.expires_at < utcnow():
         raise HTTPException(401, "session expired")
     parent = db.get(Parent, sess.parent_id)
     if not parent:
@@ -201,7 +202,9 @@ def get_current_parent(pair=Depends(require_parent)):
 
 
 def check_csrf(request: Request, sess: WebSession):
-    if request.headers.get("x-csrf-token") != sess.csrf_token:
+    got = str(request.headers.get("x-csrf-token") or "")
+    expected = str(sess.csrf_token or "")
+    if not got or not hmac.compare_digest(got, expected):
         raise HTTPException(403, "CSRF token missing/invalid")
 
 
@@ -215,7 +218,7 @@ def get_current_device(authorization: str | None = Header(default=None),
     dev = db.query(Device).filter_by(access_token_hash=hash_token(token), revoked=False).first()
     if not dev:
         raise HTTPException(401, "invalid device token")
-    if dev.access_expires_at and dev.access_expires_at < datetime.utcnow():
+    if dev.access_expires_at and dev.access_expires_at < utcnow():
         raise HTTPException(401, "access token expired")
     return dev
 
@@ -240,22 +243,26 @@ def cert_fingerprint():
 
 
 def purge_old_data(db: Session) -> dict:
+    now_utc = utcnow()
     cutoff_epoch = time_mod.time() - RETENTION_DAYS * 86400
-    cutoff_dt = datetime.utcnow() - timedelta(days=RETENTION_DAYS)
+    cutoff_dt = now_utc - timedelta(days=RETENTION_DAYS)
+    cutoff_day = (datetime.now().date() - timedelta(days=RETENTION_DAYS)).isoformat()
     events = db.query(UsageEvent).filter(UsageEvent.ts_epoch < cutoff_epoch).delete()
+    daily = db.query(DailyUsage).filter(DailyUsage.day < cutoff_day).delete()
     audits = db.query(AuditLog).filter(AuditLog.ts < cutoff_dt).delete()
     requests_del = db.query(ChildRequest).filter(ChildRequest.created_at < cutoff_dt).delete()
-    sessions = db.query(WebSession).filter(WebSession.expires_at < datetime.utcnow()).delete()
-    codes = db.query(PairingCode).filter(PairingCode.expires_at < datetime.utcnow()).delete()
+    sessions = db.query(WebSession).filter(WebSession.expires_at < now_utc).delete()
+    codes = db.query(PairingCode).filter(PairingCode.expires_at < now_utc).delete()
     db.commit()
-    return {"events_deleted": events, "audits_deleted": audits,
-            "requests_deleted": requests_del, "sessions_deleted": sessions,
-            "codes_deleted": codes}
+    return {"events_deleted": events, "daily_usage_deleted": daily,
+            "audits_deleted": audits, "requests_deleted": requests_del,
+            "sessions_deleted": sessions, "codes_deleted": codes}
 
 
 # ------------------------------------------------------------------ lifespan
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_master_key()
     Base.metadata.create_all(bind=engine)
     ensure_schema_migrations(engine)
     db = SessionLocal()
@@ -379,6 +386,7 @@ class HeartbeatIn(BaseModel):
     used_today_sec: int | None = None
     policy_version: int | None = None
     status: str | None = None
+    date: str | None = None
 
 
 class EventsIn(BaseModel):
@@ -444,7 +452,7 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
     rate_limit_login(ip)
     email = body.email.strip().lower()
     p = db.query(Parent).filter_by(email=email).first()
-    if p and p.locked_until and p.locked_until > datetime.utcnow():
+    if p and p.locked_until and p.locked_until > utcnow():
         raise HTTPException(423, "account temporarily locked (too many failed attempts)")
     ok = bool(p) and verify_password(body.password, p.password_hash)
     if ok and p.totp_secret_enc:
@@ -454,7 +462,7 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
         if p:
             p.failed_attempts = (p.failed_attempts or 0) + 1
             if p.failed_attempts >= 5:  # F5: khóa tạm 15 phút sau 5 lần sai
-                p.locked_until = datetime.utcnow() + timedelta(minutes=15)
+                p.locked_until = utcnow() + timedelta(minutes=15)
                 p.failed_attempts = 0
             audit(db, p, email, "auth.login_failed", ip)
             db.commit()
@@ -463,13 +471,19 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
     p.locked_until = None
     raw = new_token()
     sess = WebSession(token_hash=hash_token(raw), parent_id=p.id, csrf_token=new_token(16),
-                      ip=ip, expires_at=datetime.utcnow() + timedelta(hours=SESSION_HOURS))
+                      ip=ip, expires_at=utcnow() + timedelta(hours=SESSION_HOURS))
     db.add(sess)
     audit(db, p, p.email, "auth.login", ip)
     db.commit()
+    sec_env = os.getenv("OGK_SECURE_COOKIES", "").strip().lower()
+    if sec_env in ("1", "true"):
+        secure_cookie = True
+    elif sec_env in ("0", "false"):
+        secure_cookie = False
+    else:
+        secure_cookie = request.url.scheme == "https"
     response.set_cookie(SESSION_COOKIE, raw, max_age=SESSION_HOURS * 3600, httponly=True,
-                        samesite="lax", secure=os.getenv("OGK_SECURE_COOKIES") in ("1", "true"),
-                        path="/")
+                        samesite="lax", secure=secure_cookie, path="/")
     return {"id": p.id, "email": p.email, "role": p.role, "csrf_token": sess.csrf_token,
             "totp_enabled": bool(p.totp_secret_enc),
             "server_cert_fingerprint": cert_fingerprint()}
@@ -553,6 +567,20 @@ def totp_disable(body: TotpDisableIn, request: Request, pair=Depends(require_par
     return {"ok": True, "totp_enabled": False}
 
 
+def _child_dict(c: Child, devices: list | None = None) -> dict:
+    age = compute_age(c.dob)
+    out = {
+        "id": c.id,
+        "name": c.name,
+        "dob": str(c.dob) if c.dob else None,
+        "age": age,
+        "age_group": age_group_for(age),
+    }
+    if devices is not None:
+        out["devices"] = devices
+    return out
+
+
 # ------------------------------------------------------------------ children
 @app.post("/children", status_code=201)
 def create_child(body: ChildIn, request: Request, pair=Depends(require_parent),
@@ -562,18 +590,42 @@ def create_child(body: ChildIn, request: Request, pair=Depends(require_parent),
     name = body.name.strip()
     if not name:
         raise HTTPException(422, "child name required")
+    if body.dob and body.dob > datetime.now().date():
+        raise HTTPException(422, "dob cannot be in the future")
     c = Child(parent_id=parent.id, name=name, dob=body.dob)
     db.add(c)
     db.flush()
-    audit(db, parent, parent.email, "child.create", client_ip(request), new={"name": name})
+    audit(db, parent, parent.email, "child.create", client_ip(request),
+          new={"name": name, "dob": str(body.dob) if body.dob else None})
     db.commit()
     db.refresh(c)
-    return {"id": c.id, "name": c.name, "dob": str(c.dob) if c.dob else None}
+    return _child_dict(c)
+
+
+@app.put("/children/{child_id}")
+def update_child(child_id: int, body: ChildIn, request: Request,
+                 pair=Depends(require_parent), db: Session = Depends(get_db)):
+    parent, sess = pair
+    check_csrf(request, sess)
+    c = owned_child(db, parent, child_id)
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(422, "child name required")
+    if body.dob and body.dob > datetime.now().date():
+        raise HTTPException(422, "dob cannot be in the future")
+    old = {"name": c.name, "dob": str(c.dob) if c.dob else None}
+    c.name = name
+    c.dob = body.dob
+    new = {"name": c.name, "dob": str(c.dob) if c.dob else None}
+    audit(db, parent, parent.email, "child.update", client_ip(request), old=old, new=new)
+    db.commit()
+    db.refresh(c)
+    return _child_dict(c)
 
 
 @app.get("/children")
 def list_children(parent: Parent = Depends(get_current_parent), db: Session = Depends(get_db)):
-    now = datetime.utcnow()
+    now = utcnow()
     out = []
     for c in db.query(Child).filter_by(parent_id=parent.id):
         devs = []
@@ -588,8 +640,7 @@ def list_children(parent: Parent = Depends(get_current_parent), db: Session = De
                 "last_policy_version": d.last_policy_version,
                 "last_status": d.last_status,
             })
-        out.append({"id": c.id, "name": c.name, "dob": str(c.dob) if c.dob else None,
-                    "devices": devs})
+        out.append(_child_dict(c, devices=devs))
     return out
 
 
@@ -606,6 +657,7 @@ async def delete_child_data(child_id: int, request: Request, pair=Depends(requir
     for d in devices:
         ev_deleted += db.query(UsageEvent).filter_by(device_id=d.id).delete()
         req_deleted += db.query(ChildRequest).filter_by(device_id=d.id).delete()
+        db.query(DailyUsage).filter_by(device_id=d.id).delete()
         d.last_used_today_sec = 0
         cmd = Command(device_id=d.id, type="wipe_cache", payload={}, created_by=parent.email)
         db.add(cmd)
@@ -633,7 +685,7 @@ def create_pairing_code(body: PairingCodeIn, request: Request, pair=Depends(requ
     import secrets as _secrets
     code = "".join(_secrets.choice(PAIRING_ALPHABET) for _ in range(8))
     row = PairingCode(code_hash=hash_token(code), parent_id=parent.id, child_id=child.id,
-                      expires_at=datetime.utcnow() + timedelta(minutes=10))
+                      expires_at=utcnow() + timedelta(minutes=10))
     db.add(row)
     audit(db, parent, parent.email, "pairing.create", client_ip(request),
           new={"child_id": child.id})
@@ -647,7 +699,7 @@ def redeem_pairing(body: RedeemIn, request: Request, db: Session = Depends(get_d
     row = db.query(PairingCode).filter_by(code_hash=hash_token(body.code.strip().upper())).first()
     if not row or row.used_at is not None:
         raise HTTPException(404, "pairing code not found or already used")
-    if row.expires_at < datetime.utcnow():
+    if row.expires_at < utcnow():
         raise HTTPException(410, "pairing code expired")
     parent = db.get(Parent, row.parent_id)
     child = db.get(Child, row.child_id)
@@ -655,13 +707,13 @@ def redeem_pairing(body: RedeemIn, request: Request, db: Session = Depends(get_d
     access, refresh = new_token(), new_token()
     dev = Device(child_id=child.id, name=body.device_name, fingerprint=body.fingerprint,
                  access_token_hash=hash_token(access),
-                 access_expires_at=datetime.utcnow() + timedelta(minutes=ACCESS_MINUTES),
+                 access_expires_at=utcnow() + timedelta(minutes=ACCESS_MINUTES),
                  refresh_token_hash=hash_token(refresh),
                  policy_key_enc=encrypt_field(policy_key))
     db.add(dev)
     db.flush()
     get_or_create_policy(db, dev)
-    row.used_at = datetime.utcnow()
+    row.used_at = utcnow()
     # Điểm ghi nhận sự đồng ý của cha mẹ theo Nghị định 13/2023 (mục 2.3 của đề).
     audit(db, parent, parent.email, "consent.pairing", client_ip(request), role="parent",
           new={"device_id": dev.id, "child_id": child.id, "fingerprint": body.fingerprint})
@@ -673,15 +725,16 @@ def redeem_pairing(body: RedeemIn, request: Request, db: Session = Depends(get_d
 
 
 @app.post("/device/refresh")
-def device_refresh(body: RefreshIn, db: Session = Depends(get_db)):
+def device_refresh(body: RefreshIn, request: Request, db: Session = Depends(get_db)):
+    _rate_limit("device_refresh", client_ip(request), limit=60, window=60.0)
     dev = db.query(Device).filter_by(refresh_token_hash=hash_token(body.refresh_token),
                                      revoked=False).first()
     if not dev:
         raise HTTPException(401, "invalid refresh token")
     access = new_token()
     dev.access_token_hash = hash_token(access)
-    dev.access_expires_at = datetime.utcnow() + timedelta(minutes=ACCESS_MINUTES)
-    dev.last_seen = datetime.utcnow()
+    dev.access_expires_at = utcnow() + timedelta(minutes=ACCESS_MINUTES)
+    dev.last_seen = utcnow()
     db.commit()
     return {"access_token": access, "access_expires_in": ACCESS_MINUTES * 60}
 
@@ -706,9 +759,21 @@ async def revoke_device(device_id: int, request: Request, pair=Depends(require_p
 @app.post("/device/heartbeat")
 def heartbeat(body: HeartbeatIn, dev: Device = Depends(get_current_device),
               db: Session = Depends(get_db)):
-    dev.last_seen = datetime.utcnow()
+    dev.last_seen = utcnow()
     if body.used_today_sec is not None:
-        dev.last_used_today_sec = max(0, int(body.used_today_sec))
+        used_sec = max(0, int(body.used_today_sec))
+        dev.last_used_today_sec = used_sec
+        day_str = datetime.now().date().isoformat()
+        if body.date:
+            try:
+                day_str = datetime.strptime(body.date[:10], "%Y-%m-%d").date().isoformat()
+            except ValueError:
+                pass
+        du = db.query(DailyUsage).filter_by(device_id=dev.id, day=day_str).first()
+        if du is None:
+            db.add(DailyUsage(device_id=dev.id, day=day_str, used_sec=used_sec))
+        else:
+            du.used_sec = used_sec
     if body.policy_version is not None:
         dev.last_policy_version = int(body.policy_version)
     if body.status is not None:
@@ -725,7 +790,7 @@ def heartbeat(body: HeartbeatIn, dev: Device = Depends(get_current_device),
 
 @app.get("/device/policy")
 def device_policy(dev: Device = Depends(get_current_device), db: Session = Depends(get_db)):
-    dev.last_seen = datetime.utcnow()
+    dev.last_seen = utcnow()
     db.commit()
     return issue_policy(db, dev)
 
@@ -734,20 +799,23 @@ def device_policy(dev: Device = Depends(get_current_device), db: Session = Depen
 def push_events(body: EventsIn, dev: Device = Depends(get_current_device),
                 db: Session = Depends(get_db)):
     accepted = duplicates = 0
+    seen_ids: set[str] = set()
     for raw in body.events:
         try:
             ev = validate_event(raw)
         except ValueError as exc:
             raise HTTPException(422, f"invalid event: {exc}")
-        if db.query(UsageEvent).filter_by(event_id=ev["event_id"]).first():
+        eid = ev["event_id"]
+        if eid in seen_ids or db.query(UsageEvent).filter_by(event_id=eid).first():
             duplicates += 1  # idempotency: sự kiện đã nhận rồi thì không đếm hai lần
             continue
-        db.add(UsageEvent(event_id=ev["event_id"], device_id=dev.id, child_id=dev.child_id,
+        seen_ids.add(eid)
+        db.add(UsageEvent(event_id=eid, device_id=dev.id, child_id=dev.child_id,
                           type=ev["type"], subject=ev["subject"],
                           duration_sec=ev["duration_sec"], policy_id=ev["policy_id"],
                           ts_epoch=ev["ts"]))
         accepted += 1
-    dev.last_seen = datetime.utcnow()
+    dev.last_seen = utcnow()
     db.commit()
     return {"accepted": accepted, "duplicates": duplicates}
 
@@ -768,7 +836,7 @@ def command_ack(command_id: int, dev: Device = Depends(get_current_device),
     if not c or c.device_id != dev.id:
         raise HTTPException(404, "command not found")
     c.status = "done"
-    c.ack_at = datetime.utcnow()
+    c.ack_at = utcnow()
     db.commit()
     return {"id": c.id, "status": c.status}
 
@@ -813,11 +881,24 @@ def _daily_report(db: Session, device_id: int, d: date_cls) -> dict:
     counts = {"quota_warning": 0, "locked": 0}
     for e in evs:
         if e.type == "app_stop" and not is_system_process(e.subject):
-            dur = float(e.duration_sec or 0)
+            dur = max(0.0, float(e.duration_sec or 0))
             by_app[e.subject] = by_app.get(e.subject, 0.0) + dur
             try:
-                hr = datetime.fromtimestamp(e.ts_epoch).hour
-                hourly_sec[hr] += dur
+                rem = min(dur, 86400.0)
+                cursor = min(float(e.ts_epoch), end)
+                while rem > 0 and cursor > start:
+                    hr = min(23, max(0, int((cursor - start) // 3600)))
+                    hr_start = start + hr * 3600
+                    avail = cursor - hr_start
+                    if avail <= 0:
+                        cursor = hr_start - 1e-6
+                        continue
+                    take = min(rem, avail)
+                    hourly_sec[hr] += take
+                    rem -= take
+                    cursor = hr_start
+                if rem > 0:
+                    hourly_sec[0] += rem
             except Exception:
                 pass
         elif e.type == "domain_query" and not is_background_domain(e.subject):
@@ -826,11 +907,14 @@ def _daily_report(db: Session, device_id: int, d: date_cls) -> dict:
             blocks[e.type] += 1
         elif e.type in counts:
             counts[e.type] += 1
+    du = db.query(DailyUsage).filter_by(device_id=device_id, day=str(d)).first()
+    screen_min = round(du.used_sec / 60, 1) if du is not None else None
     top_apps = sorted(by_app.items(), key=lambda kv: -kv[1])[:10]
     top_domains = sorted(by_domain.items(), key=lambda kv: -kv[1])[:10]
     return {"device_id": device_id, "date": str(d),
+            "screen_time_minutes": screen_min,
             "total_app_minutes": round(sum(by_app.values()) / 60, 2),
-            "hourly_minutes": [round(s / 60, 1) for s in hourly_sec],
+            "hourly_minutes": [round(min(3600.0, s) / 60, 1) for s in hourly_sec],
             "top_apps": [{"app": k, "minutes": round(v / 60, 2)} for k, v in top_apps],
             "top_domains": [{"domain": k, "queries": v} for k, v in top_domains],
             "blocks": blocks, "counts": counts, "event_count": len(evs)}
@@ -851,6 +935,7 @@ def child_week(dev: Device = Depends(get_current_device), db: Session = Depends(
         d = end_d - timedelta(days=i)
         rep = _daily_report(db, dev.id, d)
         days.append({"date": str(d), "total_app_minutes": rep["total_app_minutes"],
+                     "screen_time_minutes": rep["screen_time_minutes"],
                      "blocks": rep["blocks"]})
     return {"device_id": dev.id, "days": days}
 
@@ -880,7 +965,8 @@ def child_audit(dev: Device = Depends(get_current_device), db: Session = Depends
             .order_by(AuditLog.id.desc()).limit(100).all())
     more = (db.query(AuditLog)
             .filter(AuditLog.parent_id == dev.child.parent_id,
-                    AuditLog.action.in_(["command.create", "request.decide", "consent.pairing"]))
+                    AuditLog.action.in_(["command.create", "request.decide",
+                                         "consent.pairing", "child.data_deleted"]))
             .order_by(AuditLog.id.desc()).limit(50).all())
     seen, out = set(), []
     for a in sorted(rows + more, key=lambda x: -x.id):
@@ -954,7 +1040,7 @@ def add_app_rule(device_id: int, body: AppRuleIn, request: Request,
     if not name:
         raise HTTPException(422, "app name required")
     rule = {**body.model_dump(), "id": uuid.uuid4().hex[:8],
-            "name": name, "sha256": sha, "set_at": datetime.utcnow().isoformat() + "Z"}
+            "name": name, "sha256": sha, "set_at": utcnow().isoformat() + "Z"}
 
     def mutate(doc):
         doc.setdefault("apps", []).append(rule)
@@ -993,7 +1079,7 @@ def add_web_rule(device_id: int, body: WebRuleIn, request: Request,
         if is_never_blocked(dom, row.document.get("web", {}).get("never_block", [])):
             raise HTTPException(400, "domain is on the never-block list (NT6) and cannot be blocked")
     rule = {"id": uuid.uuid4().hex[:8], "domain": dom, "action": body.action,
-            "set_at": datetime.utcnow().isoformat() + "Z"}
+            "set_at": utcnow().isoformat() + "Z"}
 
     def mutate(doc):
         doc.setdefault("web", {}).setdefault("rules", []).append(rule)
@@ -1062,7 +1148,7 @@ async def create_command(body: CommandIn, request: Request, pair=Depends(require
     db.add(c)
     db.flush()
     audit(db, parent, parent.email, "command.create", client_ip(request),
-          new={"device_id": dev.id, "type": body.type})
+          new={"device_id": dev.id, "type": body.type, "payload": payload})
     db.commit()
     db.refresh(c)
     sent = await manager.send(dev.id, {"type": "command", "command": cmd_dict(c)})
@@ -1100,7 +1186,7 @@ async def decide_request(req_id: int, body: DecideIn, request: Request,
         raise HTTPException(409, "already decided")
     r.status = body.decision
     r.decision_note = body.note
-    r.decided_at = datetime.utcnow()
+    r.decided_at = utcnow()
     followup_rows = []
     if body.decision == "approved" and r.type == "extra_time" and r.minutes:
         c = Command(device_id=r.device_id, type="grant_extra",
@@ -1121,7 +1207,7 @@ async def decide_request(req_id: int, body: DecideIn, request: Request,
                     normalize_domain(x.get("domain")) == subj and x.get("action") == "block")]
                 rules.append(
                     {"id": uuid.uuid4().hex[:8], "domain": subj, "action": "allow",
-                     "set_at": datetime.utcnow().isoformat() + "Z"})
+                     "set_at": utcnow().isoformat() + "Z"})
             else:
                 apps = doc.setdefault("apps", [])
                 # Gỡ các luật block cũ cùng tên (nếu không gỡ, controller khớp
@@ -1134,11 +1220,12 @@ async def decide_request(req_id: int, body: DecideIn, request: Request,
                         {"id": uuid.uuid4().hex[:8], "name": subj, "sha256": None,
                          "action": "allow", "category": "khac", "windows": [],
                          "daily_cap_min": None,
-                         "set_at": datetime.utcnow().isoformat() + "Z"})
+                         "set_at": utcnow().isoformat() + "Z"})
         doc = bump_policy(db, dev, mutate, parent.email, client_ip(request), _audit_fn)
         _notify_policy(dev.id, doc)
     audit(db, parent, parent.email, "request.decide", client_ip(request),
-          new={"request_id": req_id, "decision": body.decision})
+          new={"request_id": req_id, "decision": body.decision, "type": r.type,
+               "minutes": r.minutes, "subject": r.subject, "note": body.note})
     db.commit()
     followups = []
     for c in followup_rows:
@@ -1171,12 +1258,10 @@ def report_daily(device_id: int, date: str | None = Query(default=None),
     out = _daily_report(db, dev.id, d)
     out["requests"] = [req_dict(r) for r in db.query(ChildRequest)
                        .filter_by(device_id=dev.id).order_by(ChildRequest.id.desc()).limit(20)]
-    day_start = datetime.combine(d, time.min)
-    day_end = day_start + timedelta(days=1)
-    # Chuyển mốc ngày địa phương sang UTC để so với created_at (UTC)
-    offset_sec = datetime.now().timestamp() - datetime.utcnow().timestamp()
-    utc_start = day_start - timedelta(seconds=offset_sec)
-    utc_end = day_end - timedelta(seconds=offset_sec)
+    local_start = datetime.combine(d, time.min).astimezone()
+    local_end = datetime.combine(d + timedelta(days=1), time.min).astimezone()
+    utc_start = local_start.astimezone(timezone.utc).replace(tzinfo=None)
+    utc_end = local_end.astimezone(timezone.utc).replace(tzinfo=None)
     out["requests_day"] = [
         req_dict(r) for r in db.query(ChildRequest)
         .filter(ChildRequest.device_id == dev.id,
@@ -1185,6 +1270,53 @@ def report_daily(device_id: int, date: str | None = Query(default=None),
         .order_by(ChildRequest.id.desc()).all()
     ]
     return out
+
+
+@app.get("/reports/{device_id}/events")
+def report_events(device_id: int,
+                  date: str | None = Query(default=None),
+                  type: str | None = Query(default=None),
+                  limit: int = Query(default=100, ge=1, le=200),
+                  offset: int = Query(default=0, ge=0),
+                  parent: Parent = Depends(get_current_parent),
+                  db: Session = Depends(get_db)):
+    dev = owned_device(db, parent, device_id)
+    if type is not None and type != "" and type not in EVENT_TYPES:
+        raise HTTPException(422, f"unknown event type: {type!r}")
+    q = db.query(UsageEvent).filter(UsageEvent.device_id == dev.id)
+    if date:
+        d = _parse_date_param(date)
+        start = datetime.combine(d, time.min).timestamp()
+        end = start + 86400
+        q = q.filter(UsageEvent.ts_epoch >= start, UsageEvent.ts_epoch < end)
+    if type:
+        q = q.filter(UsageEvent.type == type)
+    rows = q.order_by(UsageEvent.ts_epoch.desc(), UsageEvent.id.desc()).limit(2000).all()
+    items = []
+    skipped = 0
+    for e in rows:
+        if e.type in ("app_start", "app_stop") and is_system_process(e.subject):
+            continue
+        if e.type == "domain_query" and is_background_domain(e.subject):
+            continue
+        if skipped < offset:
+            skipped += 1
+            continue
+        ts_dt = datetime.fromtimestamp(e.ts_epoch, tz=timezone.utc).replace(tzinfo=None)
+        items.append({
+            "id": e.id,
+            "ts": _iso_utc(ts_dt),
+            "ts_epoch": e.ts_epoch,
+            "device_id": e.device_id,
+            "child_id": e.child_id,
+            "type": e.type,
+            "subject": e.subject,
+            "duration_sec": e.duration_sec,
+            "policy_id": e.policy_id,
+        })
+        if len(items) >= limit:
+            break
+    return items
 
 
 @app.get("/reports/{device_id}/week")
@@ -1197,6 +1329,7 @@ def report_week(device_id: int, end: str | None = Query(default=None),
         d = end_d - timedelta(days=i)
         rep = _daily_report(db, dev.id, d)
         days.append({"date": str(d), "total_app_minutes": rep["total_app_minutes"],
+                     "screen_time_minutes": rep["screen_time_minutes"],
                      "blocks": rep["blocks"]})
     return {"device_id": dev.id, "days": days}
 
@@ -1250,7 +1383,7 @@ async def ws_device(ws: WebSocket, token: str = ""):
     try:
         dev = db.query(Device).filter_by(access_token_hash=hash_token(tok),
                                          revoked=False).first()
-        expired = bool(dev and dev.access_expires_at and dev.access_expires_at < datetime.utcnow())
+        expired = bool(dev and dev.access_expires_at and dev.access_expires_at < utcnow())
     finally:
         db.close()
     if not dev or expired:
@@ -1262,7 +1395,7 @@ async def ws_device(ws: WebSocket, token: str = ""):
     try:
         d = db.get(Device, did)
         if d:
-            d.last_seen = datetime.utcnow()
+            d.last_seen = utcnow()
             db.commit()
         while True:
             msg = await ws.receive_json()
@@ -1272,7 +1405,7 @@ async def ws_device(ws: WebSocket, token: str = ""):
                 c = db.get(Command, int(msg["command_id"]))
                 if c and c.device_id == did:
                     c.status = "done"
-                    c.ack_at = datetime.utcnow()
+                    c.ack_at = utcnow()
                     db.commit()
     except WebSocketDisconnect:
         pass

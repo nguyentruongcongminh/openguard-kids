@@ -210,7 +210,7 @@
         <form id="addAppForm">
           <div class="row">
             <div><label for="aaName">Tên tiến trình (vd: chrome.exe)</label><input type="text" id="aaName" required></div>
-            <div><label for="aaSha">SHA-256 (không bắt buộc)</label><input type="text" id="aaSha" placeholder="Để trống nếu không biết"></div>
+            <div><label for="aaSha">SHA-256 (không bắt buộc)</label><input type="text" id="aaSha" placeholder="Để trống nếu không biết"><div class="hint" style="margin:2px 0 0;font-size:11.5px">Lấy SHA-256: <span class="mono">Get-FileHash &lt;đường dẫn .exe&gt; -Algorithm SHA256</span></div></div>
             <div>
               <label for="aaAction">Hành động</label>
               <select id="aaAction"><option value="block">Chặn</option><option value="allow">Cho phép</option></select>
@@ -238,6 +238,7 @@
         <div class="cmd-grid" style="margin-bottom:8px">
           <button type="button" class="secondary small" id="btnPreset611">Mẫu mặc định 6–11 tuổi</button>
           <button type="button" class="secondary small" id="btnPreset1215">Mẫu gợi ý 12–15 tuổi</button>
+          <button type="button" class="secondary small" id="btnPreset16Plus">Mẫu gợi ý 16+ tuổi</button>
         </div>
         <div class="row" id="catPolicyRow"></div>
         <label style="margin-top:10px">
@@ -305,7 +306,7 @@
     <section class="card" id="secReports">
       <h2>5. Báo cáo <span class="seldev" id="repDeviceLabel"></span></h2>
       <div id="reportBody" class="hidden">
-        <h3>7 ngày gần nhất (tổng phút dùng ứng dụng mỗi ngày)</h3>
+        <h3>7 ngày gần nhất (thời lượng sử dụng máy mỗi ngày)</h3>
         <div class="chart" id="weekChart"></div>
         <h3>Chi tiết theo ngày</h3>
         <div class="row">
@@ -326,6 +327,30 @@
             <h3>Top 10 tên miền</h3>
             <table><thead><tr><th>Tên miền</th><th>Lượt truy vấn</th></tr></thead><tbody id="topDomainsBody"></tbody></table>
           </div>
+        </div>
+        <h3>Nhật ký hoạt động của thiết bị (sự kiện F3)</h3>
+        <div class="row" style="margin-bottom:8px">
+          <div style="flex:0 1 260px">
+            <label for="repEventType">Lọc theo loại sự kiện</label>
+            <select id="repEventType">
+              <option value="">Tất cả loại sự kiện</option>
+              <option value="app_start">Mở ứng dụng (app_start)</option>
+              <option value="app_stop">Dùng ứng dụng (app_stop)</option>
+              <option value="domain_query">Truy cập tên miền (domain_query)</option>
+              <option value="blocked_app">Chặn ứng dụng (blocked_app)</option>
+              <option value="blocked_domain">Chặn trang web (blocked_domain)</option>
+              <option value="quota_warning">Cảnh báo sắp hết giờ (quota_warning)</option>
+              <option value="locked">Khóa máy (locked)</option>
+              <option value="unlock_request">Yêu cầu của trẻ (unlock_request)</option>
+              <option value="override_granted">Cộng thêm giờ (override_granted)</option>
+            </select>
+          </div>
+        </div>
+        <div class="tblwrap">
+          <table>
+            <thead><tr><th>Thời gian</th><th>Loại sự kiện</th><th>Ứng dụng / Tên miền</th><th>Thời lượng</th><th>Chính sách</th></tr></thead>
+            <tbody id="repEventsBody"></tbody>
+          </table>
         </div>
       </div>
       <p class="hint" id="reportEmpty">Hãy chọn một thiết bị ở mục 1 để xem báo cáo.</p>
@@ -409,6 +434,13 @@
         </div>
       </div>
     </section>
+
+    <!-- 9. TỔNG QUAN QUẢN TRỊ (ADMIN) -->
+    <section class="card hidden" id="secAdmin">
+      <h2>9. Tổng quan quản trị hệ thống (Admin)</h2>
+      <p class="hint">Chỉ hiển thị cho tài khoản có vai trò <strong>admin</strong>.</p>
+      <div id="adminOverviewBox" class="hint">Đang tải…</div>
+    </section>
   </main>
 
   <footer>
@@ -453,6 +485,17 @@ function fmtDate(dstr){
   const p = String(dstr).slice(0,10).split("-");
   return p.length === 3 ? p[2] + "/" + p[1] : esc(dstr);
 }
+function fmtDob(dstr){
+  if(!dstr) return "—";
+  const p = String(dstr).slice(0,10).split("-");
+  return p.length === 3 ? (p[2] + "/" + p[1] + "/" + p[0]) : esc(dstr);
+}
+const EVENT_LABELS = {
+  app_start: "Mở ứng dụng", app_stop: "Dùng ứng dụng", domain_query: "Truy cập tên miền",
+  blocked_app: "Chặn ứng dụng", blocked_domain: "Chặn trang web",
+  quota_warning: "Cảnh báo giờ", locked: "Khóa máy",
+  unlock_request: "Yêu cầu của trẻ", override_granted: "Cộng thêm giờ"
+};
 
 let toastTimer = null;
 function toast(msg, isErr){
@@ -514,7 +557,23 @@ function showApp(){
     $("certFpLine").hidden = false;
   }
   renderSecurityUI();
+  if(meInfo && meInfo.role === "admin"){
+    $("secAdmin").classList.remove("hidden");
+    loadAdminOverview();
+  } else {
+    $("secAdmin").classList.add("hidden");
+  }
   loadAll();
+}
+async function loadAdminOverview(){
+  try {
+    const ov = await api("GET", "/admin/overview");
+    if(ov){
+      $("adminOverviewBox").innerHTML = "Phụ huynh: <strong>" + esc(ov.parents) + "</strong> · Trẻ: <strong>"
+        + esc(ov.children) + "</strong> · Thiết bị: <strong>" + esc(ov.devices)
+        + "</strong> · Tổng sự kiện: <strong>" + esc(ov.events) + "</strong>";
+    }
+  } catch(e){ /* bỏ qua nếu không có quyền */ }
 }
 $("tabLogin").addEventListener("click", () => {
   $("tabLogin").className = "";
@@ -610,7 +669,8 @@ function renderChildren(){
     const card = document.createElement("div");
     card.className = "child-card";
     let html = "<h3>" + esc(c.name) + "</h3>";
-    html += '<p class="hint">Ngày sinh: ' + (c.dob ? fmtDate(c.dob) : "—") + "</p>";
+    const ageTxt = (c.age != null) ? (" · " + c.age + " tuổi (nhóm " + esc(c.age_group || "6-11") + " tuổi)") : "";
+    html += '<p class="hint">Ngày sinh: ' + (c.dob ? fmtDob(c.dob) : "—") + ageTxt + "</p>";
     const devs = c.devices || [];
     if(!devs.length){
       html += '<p class="hint">Chưa có thiết bị nào. Bấm “Tạo mã ghép đôi” rồi nhập mã vào agent trên máy của trẻ.</p>';
@@ -972,6 +1032,10 @@ $("btnPreset1215").addEventListener("click", () => applyWebPreset({
   giao_duc: "allow", giai_tri: "allow", mang_xa_hoi: "block",
   tro_choi: "allow", khong_phu_hop: "block", chua_phan_loai: "allow"
 }));
+$("btnPreset16Plus").addEventListener("click", () => applyWebPreset({
+  giao_duc: "allow", giai_tri: "allow", mang_xa_hoi: "allow",
+  tro_choi: "allow", khong_phu_hop: "block", chua_phan_loai: "allow"
+}));
 
 $("btnSaveWebSettings").addEventListener("click", async () => {
   if(!selDeviceId) return;
@@ -1097,33 +1161,63 @@ async function loadReport(){
   if(!selDeviceId) return;
   const week = await run(api("GET", "/reports/" + selDeviceId + "/week"));
   if(week && Array.isArray(week.days)){
-    const max = Math.max(1, ...week.days.map((d) => d.total_app_minutes || 0));
+    const vals = week.days.map((d) => d.screen_time_minutes != null ? d.screen_time_minutes : (d.total_app_minutes || 0));
+    const max = Math.max(1, ...vals);
     const chart = $("weekChart");
     chart.innerHTML = "";
-    for(const d of week.days){
-      const v = d.total_app_minutes || 0;
+    week.days.forEach((d, idx) => {
+      const v = vals[idx];
       const col = document.createElement("div");
       col.className = "bar-col";
       col.innerHTML = '<div class="bar-val">' + Math.round(v) + "′</div>"
         + '<div class="bar" style="height:' + Math.max(2, Math.round(v / max * 105)) + 'px"></div>'
         + '<div class="bar-lab">' + fmtDate(d.date) + "<br>" + totalBlocks(d.blocks) + " lần chặn</div>";
       chart.appendChild(col);
-    }
+    });
   }
   const today = await run(api("GET", "/reports/" + selDeviceId));
   if(today){
     if(today.date) $("repDate").value = String(today.date).slice(0, 10);
     renderReport(today);
   }
+  loadReportEvents();
 }
 $("repDate").addEventListener("change", async () => {
   if(!selDeviceId || !$("repDate").value) return;
   const r = await run(api("GET", "/reports/" + selDeviceId + "?date=" + encodeURIComponent($("repDate").value)));
   if(r) renderReport(r);
+  loadReportEvents();
 });
+$("repEventType").addEventListener("change", loadReportEvents);
+async function loadReportEvents(){
+  if(!selDeviceId) return;
+  const d = $("repDate").value || "";
+  const t = $("repEventType").value || "";
+  const url = "/reports/" + selDeviceId + "/events?limit=100"
+    + (d ? "&date=" + encodeURIComponent(d) : "")
+    + (t ? "&type=" + encodeURIComponent(t) : "");
+  const rows = await run(api("GET", url));
+  const tb = $("repEventsBody");
+  if(!tb || !rows) return;
+  tb.innerHTML = rows.length
+    ? rows.map((e) => {
+        const dur = (e.duration_sec && e.duration_sec > 0)
+          ? (e.duration_sec >= 60 ? Math.round(e.duration_sec / 60) + " phút" : Math.round(e.duration_sec) + " giây")
+          : "—";
+        return "<tr><td>" + fmtTs(e.ts) + "</td>"
+          + "<td>" + esc(EVENT_LABELS[e.type] || e.type) + "</td>"
+          + "<td>" + esc(e.subject || "—") + "</td>"
+          + "<td>" + dur + "</td>"
+          + "<td>v" + esc(e.policy_id) + "</td></tr>";
+      }).join("")
+    : '<tr><td colspan="5" class="hint">Chưa có sự kiện nào trong ngày/bộ lọc này.</td></tr>';
+}
 function renderReport(r){
   const blocks = r.blocks || {};
-  let html = "<p>Tổng thời gian dùng ứng dụng: <strong>" + Math.round(r.total_app_minutes || 0) + " phút</strong>"
+  const screenPart = (r.screen_time_minutes != null)
+    ? ("Thời gian sử dụng máy: <strong>" + Math.round(r.screen_time_minutes) + " phút</strong> · ")
+    : "";
+  let html = "<p>" + screenPart + "Tổng thời gian dùng ứng dụng: <strong>" + Math.round(r.total_app_minutes || 0) + " phút</strong>"
     + " · Số lần chặn ứng dụng: <strong>" + (blocks.blocked_app || 0) + "</strong>"
     + " · Số lần chặn web: <strong>" + (blocks.blocked_domain || 0) + "</strong></p>";
   if(r.counts && typeof r.counts === "object"){

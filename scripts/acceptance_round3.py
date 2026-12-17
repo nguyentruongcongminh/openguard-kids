@@ -37,7 +37,16 @@ def check(name, ok, detail=""):
     print(f"[{'PASS' if ok else 'FAIL'}] {name} {detail if not ok else ''}")
 
 
+def _utf8_stdio():
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main():
+    _utf8_stdio()
     # ------------------------------------------------ 1) bộ miền kiểm thử
     from app.models import Base, DomainCategory, SessionLocal, engine
     Base.metadata.create_all(bind=engine)
@@ -105,7 +114,7 @@ def main():
     doc2["time"]["schedule"] = [[1] * 48 for _ in range(7)]
     pm2 = PolicyManager(store, "")
     pm2._doc = doc2
-    keeper = TimeKeeper(store, pm2)
+    keeper = TimeKeeper(store, pm2, is_locked_fn=lambda: False, idle_fn=lambda: 0.0)
     t0 = time.monotonic()
     deadline = t0 + 10
     while time.monotonic() < deadline:
@@ -126,7 +135,8 @@ def main():
     pm3 = PolicyManager(store3, "")
     pm3._doc = doc3
     locked_at = []
-    keeper3 = TimeKeeper(store3, pm3, on_lock=lambda reason: locked_at.append(time.monotonic()))
+    keeper3 = TimeKeeper(store3, pm3, on_lock=lambda reason: locked_at.append(time.monotonic()),
+                         is_locked_fn=lambda: False, idle_fn=lambda: 0.0)
     t0 = time.monotonic()
     while time.monotonic() - t0 < 100 and not locked_at:
         keeper3.tick()

@@ -86,7 +86,16 @@ class Parent:
         return r.json()
 
 
+def _utf8_stdio():
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main():
+    _utf8_stdio()
     import requests
 
     # ---------------------------------------------------------- pha HTTP
